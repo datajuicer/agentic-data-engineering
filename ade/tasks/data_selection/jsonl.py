@@ -1,9 +1,10 @@
 """Split UTF-8 selection artifacts on physical record boundaries."""
 
+from collections.abc import Iterator
+from io import BytesIO, TextIOWrapper
 
-def split_jsonl_lines(content: bytes) -> list[str]:
-    text = content.decode("utf-8")
+
+def iter_jsonl_lines(content: bytes) -> Iterator[str]:
     # Unicode separators such as U+2028 can appear inside JSON strings.
-    if "\r" in text:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return text.split("\n")
+    with TextIOWrapper(BytesIO(content), encoding="utf-8", newline=None) as stream:
+        yield from stream

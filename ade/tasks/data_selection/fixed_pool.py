@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from ade.tasks.data_selection.jsonl import split_jsonl_lines
+from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 
 
 CANONICAL_SFT_CUTOFF_LEN = 16_384
@@ -122,8 +123,9 @@ def _build_fixed_pool_cached(
     tokenizer.add_special_tokens(
         {"additional_special_tokens": list(THINKING_TOKENS)}
     )
-    inventory: list[dict[str, Any]] = []
-    training: list[dict[str, Any]] = []
+    inventory = BytesIO()
+    training = BytesIO()
+    row_count = 0
     truncated_rows = 0
     for batch in _tokenizer_batches(source_bytes, system_prompt):
         token_ids = tokenizer.apply_chat_template(
@@ -138,7 +140,8 @@ def _build_fixed_pool_cached(
             truncated_rows += will_truncate
             effective_token_count = min(rendered_token_count, cutoff_len)
             trajectory_id = f"openthoughts-{row_index:04d}"
-            inventory.append(
+            _write_jsonl_row(
+                inventory,
                 {
                     "candidate_id": trajectory_id,
                     "problem_id": trajectory_id,
@@ -150,7 +153,8 @@ def _build_fixed_pool_cached(
                     "quality_score": 1.0,
                 }
             )
-            training.append(
+            _write_jsonl_row(
+                training,
                 {
                     "trajectory_id": trajectory_id,
                     "conversations": [
@@ -167,15 +171,16 @@ def _build_fixed_pool_cached(
                     },
                 }
             )
-    if not inventory:
+            row_count += 1
+    if row_count == 0:
         raise ValueError("canonical SFT fixed pool has no rows")
     return (
-        _jsonl_bytes(inventory),
-        _jsonl_bytes(training),
+        inventory.getvalue(),
+        training.getvalue(),
         {
             _SOURCE_DIGEST_FIELD: source_sha256,
-            "source_rows": len(inventory),
-            "training_rows": len(inventory),
+            "source_rows": row_count,
+            "training_rows": row_count,
             "truncated_rows": truncated_rows,
             "cutoff_len": cutoff_len,
         },
@@ -187,7 +192,7 @@ def _tokenizer_batches(
 ) -> Iterator[list[tuple[int, list[dict[str, str]]]]]:
     batch: list[tuple[int, list[dict[str, str]]]] = []
     batch_chars = 0
-    for row_index, line in enumerate(split_jsonl_lines(source_bytes)):
+    for row_index, line in enumerate(iter_jsonl_lines(source_bytes)):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -256,11 +261,6 @@ def _length_bin(token_count: int) -> str:
     return "8193_16384"
 
 
-def _jsonl_bytes(rows: list[dict[str, Any]]) -> bytes:
-    return (
-        "\n".join(
-            json.dumps(row, ensure_ascii=False, separators=(",", ":"))
-            for row in rows
-        )
-        + "\n"
-    ).encode("utf-8")
+def _write_jsonl_row(output: BytesIO, row: dict[str, Any]) -> None:
+    output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    output.write(b"\n")

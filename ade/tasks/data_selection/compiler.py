@@ -10,7 +10,7 @@ from ade.tasks.data_selection.selection_contract import (
     validate_selection_source,
 )
 from ade.tasks.data_selection.fixed_pool import build_fixed_pool_from_task
-from ade.tasks.data_selection.jsonl import split_jsonl_lines
+from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 from ade.tasks.data_selection.selection_runtime import _with_training_examples
 from ade.tasks.contracts import ArtifactCompilationRequest, CompiledArtifact
 from ade.rubric_jobs.process import parse_process_rubric
@@ -53,17 +53,17 @@ def _probe_selection(
 ) -> None:
     rows = [
         json.loads(line)
-        for line in split_jsonl_lines(inventory)
+        for line in iter_jsonl_lines(inventory)
         if line.strip()
     ]
     if not rows or any(not isinstance(row, dict) for row in rows):
         raise ValueError("candidate_inventory must contain JSON objects")
     training_rows = [
         json.loads(line)
-        for line in split_jsonl_lines(training)
+        for line in iter_jsonl_lines(training)
         if line.strip()
     ]
-    rows = _with_training_examples(rows, training_rows)
+    selector_rows = _with_training_examples(rows, training_rows)
     namespace: dict[str, object] = {}
     tree = validate_selection_source(source)
     judge_calls = [
@@ -118,7 +118,7 @@ def _probe_selection(
         return evidence
     try:
         selected = asyncio.run(
-            entrypoint(json.loads(json.dumps(rows)), expected_size, probe_judge)
+            entrypoint(selector_rows, expected_size, probe_judge)
         )
     except Exception as error:
         raise ValueError(

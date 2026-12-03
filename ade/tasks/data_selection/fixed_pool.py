@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Mapping
@@ -10,11 +11,31 @@ from typing import Any, Mapping
 
 CANONICAL_SFT_CUTOFF_LEN = 16_384
 THINKING_TOKENS = ("<think>", "</think>")
+_SOURCE_DIGEST_FIELD = "fixed_training_data_sha256"
+
+
+def normalize_source_sha256(value: object) -> str:
+    if isinstance(value, str):
+        digest = value.lower()
+        if len(digest) == 64 and all(char in "0123456789abcdef" for char in digest):
+            return digest
+    raise ValueError(
+        f"task.data.{_SOURCE_DIGEST_FIELD} must be a 64-digit SHA-256 hex digest"
+    )
+
+
+def verify_source_sha256(actual_sha256: object, expected_sha256: object) -> None:
+    expected = normalize_source_sha256(expected_sha256)
+    if actual_sha256 != expected:
+        raise ValueError(
+            f"task.data.{_SOURCE_DIGEST_FIELD} mismatch: "
+            f"expected={expected}, actual={actual_sha256}"
+        )
 
 
 def build_fixed_pool_from_task(
     task_config: Mapping[str, object],
-) -> tuple[bytes, bytes, dict[str, int]]:
+) -> tuple[bytes, bytes, dict[str, int | str]]:
     data = task_config.get("data")
     if not isinstance(data, Mapping):
         raise ValueError("Data Selection task config requires data")
@@ -33,7 +54,14 @@ def build_fixed_pool_from_task(
     system_prompt = prompt_protocol["system_prompt"].get("content")
     if not isinstance(system_prompt, str) or not system_prompt:
         raise ValueError("Data Selection fixed pool system prompt is missing")
-    inventory, training, stats = build_fixed_pool(source_path, model_path, system_prompt)
+    expected_sha256 = (
+        normalize_source_sha256(data[_SOURCE_DIGEST_FIELD])
+        if _SOURCE_DIGEST_FIELD in data
+        else None
+    )
+    inventory, training, stats = build_fixed_pool(
+        source_path, model_path, system_prompt, expected_sha256=expected_sha256
+    )
     if type(pool_size) is not int or pool_size <= 0:
         raise ValueError("Data Selection task.data.pool_size must be positive")
     if stats.get("source_rows") != pool_size:
@@ -44,19 +72,41 @@ def build_fixed_pool_from_task(
     return inventory, training, stats
 
 
-@lru_cache(maxsize=8)
 def build_fixed_pool(
     source_path: str,
     model_path: str,
     system_prompt: str,
     cutoff_len: int = CANONICAL_SFT_CUTOFF_LEN,
-) -> tuple[bytes, bytes, dict[str, int]]:
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[bytes, bytes, dict[str, int | str]]:
     """Return all source rows; LlamaFactory owns cutoff-time truncation."""
 
     if cutoff_len != CANONICAL_SFT_CUTOFF_LEN:
         raise ValueError(
             f"canonical SFT cutoff_len must be {CANONICAL_SFT_CUTOFF_LEN}"
         )
+    with Path(source_path).open("rb") as source:
+        source_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
+    if expected_sha256 is not None:
+        verify_source_sha256(source_sha256, expected_sha256)
+    inventory, training, stats = _build_fixed_pool_cached(
+        source_path, model_path, system_prompt, cutoff_len, source_sha256
+    )
+    return inventory, training, stats.copy()
+
+
+@lru_cache(maxsize=8)
+def _build_fixed_pool_cached(
+    source_path: str,
+    model_path: str,
+    system_prompt: str,
+    cutoff_len: int,
+    source_sha256: str,
+) -> tuple[bytes, bytes, dict[str, int | str]]:
+    source_bytes = Path(source_path).read_bytes()
+    if hashlib.sha256(source_bytes).hexdigest() != source_sha256:
+        raise ValueError("Data Selection fixed pool changed while it was being read")
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -68,12 +118,11 @@ def build_fixed_pool(
     tokenizer.add_special_tokens(
         {"additional_special_tokens": list(THINKING_TOKENS)}
     )
-    source = Path(source_path)
     inventory: list[dict[str, Any]] = []
     training: list[dict[str, Any]] = []
     total_rows = 0
     truncated_rows = 0
-    for row_index, line in enumerate(source.read_text(encoding="utf-8").splitlines()):
+    for row_index, line in enumerate(source_bytes.decode("utf-8").splitlines()):
         if not line.strip():
             continue
         total_rows += 1
@@ -130,6 +179,7 @@ def build_fixed_pool(
         _jsonl_bytes(inventory),
         _jsonl_bytes(training),
         {
+            _SOURCE_DIGEST_FIELD: source_sha256,
             "source_rows": total_rows,
             "training_rows": len(inventory),
             "truncated_rows": truncated_rows,

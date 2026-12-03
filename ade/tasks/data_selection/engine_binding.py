@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import json
 
-from ade.tasks.data_selection.fixed_pool import build_fixed_pool_from_task
+from ade.tasks.data_selection.fixed_pool import (
+    build_fixed_pool_from_task,
+    verify_source_sha256,
+)
 from ade.tasks.contracts import (
     EngineArtifactBinding,
     EngineArtifactBindingRequest,
@@ -38,6 +41,7 @@ def bind_engine_artifact(
             sft=sft,
             dataset_name=dataset_name,
             select_size=select_size,
+            task_data=task_data,
         )
 
     inventory, training, pool_stats = build_fixed_pool_from_task(request.task_config)
@@ -71,6 +75,7 @@ def _bind_final_realization(
     sft: dict[str, object],
     dataset_name: str,
     select_size: int,
+    task_data: dict[str, object],
 ) -> EngineArtifactBinding:
     realization = request.final_realization
     if realization.get("schema_version") != "ade.data_selection_realization.v1":
@@ -87,6 +92,14 @@ def _bind_final_realization(
         or not isinstance(candidate_pool, dict)
     ):
         raise ValueError("Data Selection final realization payload is incomplete")
+    if "fixed_training_data_sha256" in task_data:
+        pool_stats = candidate_pool.get("stats")
+        source_sha256 = (
+            pool_stats.get("fixed_training_data_sha256")
+            if isinstance(pool_stats, dict)
+            else None
+        )
+        verify_source_sha256(source_sha256, task_data["fixed_training_data_sha256"])
 
     root = f"{request.binding_uri.rstrip('/')}/final-realization"
     script_ref = f"{root}/selection.py"

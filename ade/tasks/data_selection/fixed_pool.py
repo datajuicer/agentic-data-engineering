@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 import hashlib
-from io import BytesIO
+from io import BufferedReader, BytesIO, FileIO, RawIOBase
 import json
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, BinaryIO, Iterator, Mapping
 
 from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 
@@ -109,9 +109,40 @@ def _build_fixed_pool_cached(
     cutoff_len: int,
     source_sha256: str,
 ) -> tuple[bytes, bytes, dict[str, int | str]]:
-    source_bytes = Path(source_path).read_bytes()
-    if hashlib.sha256(source_bytes).hexdigest() != source_sha256:
-        raise ValueError("Data Selection fixed pool changed while it was being read")
+    with FileIO(source_path, "r") as source:
+        reader = _HashingReader(source)
+        with BufferedReader(reader) as buffered:
+            result = _compile_fixed_pool(buffered, model_path, system_prompt, cutoff_len)
+        if reader.digest.hexdigest() != source_sha256:
+            raise ValueError("Data Selection fixed pool changed while it was being read")
+    inventory, training, stats = result
+    return inventory, training, {_SOURCE_DIGEST_FIELD: source_sha256, **stats}
+
+
+class _HashingReader(RawIOBase):
+    """Track the exact source bytes consumed by the JSONL decoder."""
+
+    def __init__(self, source: FileIO) -> None:
+        super().__init__()
+        self.source = source
+        self.digest = hashlib.sha256()
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        size = self.source.readinto(buffer)
+        if size:
+            self.digest.update(memoryview(buffer)[:size])
+        return size
+
+
+def _compile_fixed_pool(
+    source: BinaryIO,
+    model_path: str,
+    system_prompt: str,
+    cutoff_len: int,
+) -> tuple[bytes, bytes, dict[str, int]]:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -127,7 +158,7 @@ def _build_fixed_pool_cached(
     training = BytesIO()
     row_count = 0
     truncated_rows = 0
-    for batch in _tokenizer_batches(source_bytes, system_prompt):
+    for batch in _tokenizer_batches(source, system_prompt):
         token_ids = tokenizer.apply_chat_template(
             [messages for _, messages in batch],
             tokenize=True,
@@ -178,7 +209,6 @@ def _build_fixed_pool_cached(
         inventory.getvalue(),
         training.getvalue(),
         {
-            _SOURCE_DIGEST_FIELD: source_sha256,
             "source_rows": row_count,
             "training_rows": row_count,
             "truncated_rows": truncated_rows,
@@ -188,11 +218,11 @@ def _build_fixed_pool_cached(
 
 
 def _tokenizer_batches(
-    source_bytes: bytes, system_prompt: str
+    source: bytes | BinaryIO, system_prompt: str
 ) -> Iterator[list[tuple[int, list[dict[str, str]]]]]:
     batch: list[tuple[int, list[dict[str, str]]]] = []
     batch_chars = 0
-    for row_index, line in enumerate(iter_jsonl_lines(source_bytes)):
+    for row_index, line in enumerate(iter_jsonl_lines(source)):
         if not line.strip():
             continue
         row = json.loads(line)

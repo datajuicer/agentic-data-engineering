@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter
 import json
 
+from ade.tasks.data_selection.jsonl import split_jsonl_lines
 from ade.tasks.data_selection.selection_contract import (
     validate_selection_source,
 )
@@ -74,7 +75,7 @@ async def execute_selection_async(
         raise ValueError("selection.py must return unique non-empty trajectory IDs")
     if len(selected) != select_size:
         raise ValueError("selection.py returned the wrong number of trajectory IDs")
-    return _materialize(inventory, _jsonl(training_dataset, "training_dataset"), selected)
+    return _materialize(inventory, training_rows, selected)
 
 
 def _with_training_examples(
@@ -241,7 +242,7 @@ def _jsonl(content: bytes, label: str) -> list[dict[str, object]]:
     try:
         values = [
             json.loads(line)
-            for line in content.decode("utf-8").splitlines()
+            for line in split_jsonl_lines(content)
             if line.strip()
         ]
     except (UnicodeDecodeError, json.JSONDecodeError) as error:

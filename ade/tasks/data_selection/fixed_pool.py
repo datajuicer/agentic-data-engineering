@@ -6,12 +6,16 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
+
+from ade.tasks.data_selection.jsonl import split_jsonl_lines
 
 
 CANONICAL_SFT_CUTOFF_LEN = 16_384
 THINKING_TOKENS = ("<think>", "</think>")
 _SOURCE_DIGEST_FIELD = "fixed_training_data_sha256"
+_TOKENIZER_BATCH_ROWS = 128
+_TOKENIZER_BATCH_CHARS = 256 * 1024
 
 
 def normalize_source_sha256(value: object) -> str:
@@ -120,59 +124,49 @@ def _build_fixed_pool_cached(
     )
     inventory: list[dict[str, Any]] = []
     training: list[dict[str, Any]] = []
-    total_rows = 0
     truncated_rows = 0
-    for row_index, line in enumerate(source_bytes.decode("utf-8").splitlines()):
-        if not line.strip():
-            continue
-        total_rows += 1
-        row = json.loads(line)
-        conversations = row.get("conversations") if isinstance(row, dict) else None
-        messages, assistant_target = _messages(conversations, row_index)
-        rendered_messages = [
-            {"role": "system", "content": system_prompt},
-            *messages,
-        ]
+    for batch in _tokenizer_batches(source_bytes, system_prompt):
         token_ids = tokenizer.apply_chat_template(
-            rendered_messages,
+            [messages for _, messages in batch],
             tokenize=True,
             add_generation_prompt=False,
         )
-        rendered_token_count = len(token_ids)
-        will_truncate = rendered_token_count > cutoff_len
-        if will_truncate:
-            truncated_rows += 1
-        effective_token_count = min(rendered_token_count, cutoff_len)
-        trajectory_id = f"openthoughts-{row_index:04d}"
-        inventory.append(
-            {
-                "candidate_id": trajectory_id,
-                "problem_id": trajectory_id,
-                "trajectory_ids": [trajectory_id],
-                "token_count": effective_token_count,
-                "domain": "math_code_science",
-                "difficulty": "unlabeled",
-                "length_bin": _length_bin(effective_token_count),
-                "quality_score": 1.0,
-            }
-        )
-        training.append(
-            {
-                "trajectory_id": trajectory_id,
-                "conversations": [
-                    {"from": message["role"], "value": message["content"]}
-                    for message in messages
-                ],
-                "target_contract": {
-                    "starts_with_open_tag": assistant_target.startswith("<think>"),
-                    "paired_thinking_tags": True,
-                    "nonempty_final_answer": True,
-                    "source_rendered_token_count": rendered_token_count,
-                    "training_cutoff_len": cutoff_len,
-                    "will_truncate": will_truncate,
-                },
-            }
-        )
+        for (row_index, rendered_messages), ids in zip(batch, token_ids, strict=True):
+            messages = rendered_messages[1:]
+            rendered_token_count = len(ids)
+            will_truncate = rendered_token_count > cutoff_len
+            truncated_rows += will_truncate
+            effective_token_count = min(rendered_token_count, cutoff_len)
+            trajectory_id = f"openthoughts-{row_index:04d}"
+            inventory.append(
+                {
+                    "candidate_id": trajectory_id,
+                    "problem_id": trajectory_id,
+                    "trajectory_ids": [trajectory_id],
+                    "token_count": effective_token_count,
+                    "domain": "math_code_science",
+                    "difficulty": "unlabeled",
+                    "length_bin": _length_bin(effective_token_count),
+                    "quality_score": 1.0,
+                }
+            )
+            training.append(
+                {
+                    "trajectory_id": trajectory_id,
+                    "conversations": [
+                        {"from": message["role"], "value": message["content"]}
+                        for message in messages
+                    ],
+                    "target_contract": {
+                        "starts_with_open_tag": True,
+                        "paired_thinking_tags": True,
+                        "nonempty_final_answer": True,
+                        "source_rendered_token_count": rendered_token_count,
+                        "training_cutoff_len": cutoff_len,
+                        "will_truncate": will_truncate,
+                    },
+                }
+            )
     if not inventory:
         raise ValueError("canonical SFT fixed pool has no rows")
     return (
@@ -180,7 +174,7 @@ def _build_fixed_pool_cached(
         _jsonl_bytes(training),
         {
             _SOURCE_DIGEST_FIELD: source_sha256,
-            "source_rows": total_rows,
+            "source_rows": len(inventory),
             "training_rows": len(inventory),
             "truncated_rows": truncated_rows,
             "cutoff_len": cutoff_len,
@@ -188,10 +182,33 @@ def _build_fixed_pool_cached(
     )
 
 
-def _messages(
-    conversations: object,
-    row_index: int,
-) -> tuple[list[dict[str, str]], str]:
+def _tokenizer_batches(
+    source_bytes: bytes, system_prompt: str
+) -> Iterator[list[tuple[int, list[dict[str, str]]]]]:
+    batch: list[tuple[int, list[dict[str, str]]]] = []
+    batch_chars = 0
+    for row_index, line in enumerate(split_jsonl_lines(source_bytes)):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        conversations = row.get("conversations") if isinstance(row, dict) else None
+        messages = _messages(conversations, row_index)
+        rendered = [{"role": "system", "content": system_prompt}, *messages]
+        row_chars = sum(len(message["content"]) for message in rendered)
+        if batch and (
+            len(batch) >= _TOKENIZER_BATCH_ROWS
+            or batch_chars + row_chars > _TOKENIZER_BATCH_CHARS
+        ):
+            yield batch
+            batch = []
+            batch_chars = 0
+        batch.append((row_index, rendered))
+        batch_chars += row_chars
+    if batch:
+        yield batch
+
+
+def _messages(conversations: object, row_index: int) -> list[dict[str, str]]:
     if not isinstance(conversations, list) or not conversations:
         raise ValueError(f"OpenThoughts row {row_index} has no conversations")
     messages: list[dict[str, str]] = []
@@ -228,7 +245,7 @@ def _messages(
         raise ValueError(
             f"OpenThoughts row {row_index} violates the thinking target contract"
         )
-    return messages, target
+    return messages
 
 
 def _length_bin(token_count: int) -> str:

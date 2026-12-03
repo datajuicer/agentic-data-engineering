@@ -8,6 +8,7 @@ from typing import Mapping
 
 from ade.tasks.contracts import BaselineArtifactRequest, CompiledArtifact
 from ade.tasks.data_selection.fixed_pool import build_fixed_pool_from_task
+from ade.tasks.data_selection.jsonl import split_jsonl_lines
 
 
 def build_baseline(request: BaselineArtifactRequest) -> CompiledArtifact:
@@ -76,7 +77,7 @@ def _groups(content: bytes) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     seen_candidates: set[str] = set()
     seen_trajectories: set[str] = set()
-    for line_number, line in enumerate(content.decode("utf-8").splitlines(), 1):
+    for line_number, line in enumerate(split_jsonl_lines(content), 1):
         if not line.strip():
             continue
         try:

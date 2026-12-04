@@ -7,7 +7,10 @@ import random
 from typing import Mapping
 
 from ade.tasks.contracts import BaselineArtifactRequest, CompiledArtifact
-from ade.tasks.data_selection.fixed_pool import build_fixed_pool_from_task
+from ade.tasks.data_selection.fixed_pool import (
+    build_fixed_pool_from_task,
+    read_fixed_pool_candidate_ids,
+)
 from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 
 
@@ -40,14 +43,12 @@ def _canonical_singleton_groups(
     data = task_config.get("data")
     if not isinstance(data, Mapping) or "fixed_training_data" not in data:
         return None
-    pool_size = _positive_int(data.get("pool_size"), "data.pool_size")
     return [
         {
             "candidate_id": trajectory_id,
             "trajectory_ids": [trajectory_id],
         }
-        for row_index in range(pool_size)
-        for trajectory_id in (f"openthoughts-{row_index:04d}",)
+        for trajectory_id in read_fixed_pool_candidate_ids(data)
     ]
 
 

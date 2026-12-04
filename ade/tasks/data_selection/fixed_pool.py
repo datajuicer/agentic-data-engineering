@@ -38,6 +38,25 @@ def verify_source_sha256(actual_sha256: object, expected_sha256: object) -> None
         )
 
 
+def read_fixed_pool_candidate_ids(data: Mapping[str, object]) -> list[str]:
+    """Read canonical baseline IDs without loading a tokenizer."""
+    source_path = data.get("fixed_training_data")
+    if not isinstance(source_path, str) or not source_path:
+        raise ValueError("Data Selection fixed pool binding is incomplete")
+    with FileIO(source_path, "r") as source:
+        reader = _HashingReader(source)
+        with BufferedReader(reader) as buffered:
+            candidate_ids = [
+                _trajectory_id(row_index)
+                for row_index, line in enumerate(iter_jsonl_lines(buffered))
+                if line.strip()
+            ]
+        if _SOURCE_DIGEST_FIELD in data:
+            verify_source_sha256(reader.digest.hexdigest(), data[_SOURCE_DIGEST_FIELD])
+    _verify_pool_size(len(candidate_ids), data.get("pool_size"))
+    return candidate_ids
+
+
 def build_fixed_pool_from_task(
     task_config: Mapping[str, object],
 ) -> tuple[bytes, bytes, dict[str, int | str]]:
@@ -67,14 +86,18 @@ def build_fixed_pool_from_task(
     inventory, training, stats = build_fixed_pool(
         source_path, model_path, system_prompt, expected_sha256=expected_sha256
     )
+    _verify_pool_size(stats["source_rows"], pool_size)
+    return inventory, training, stats
+
+
+def _verify_pool_size(source_rows: object, pool_size: object) -> None:
     if type(pool_size) is not int or pool_size <= 0:
         raise ValueError("Data Selection task.data.pool_size must be positive")
-    if stats.get("source_rows") != pool_size:
+    if source_rows != pool_size:
         raise ValueError(
             "Data Selection fixed pool row count does not match task.data.pool_size: "
-            f"expected={pool_size}, actual={stats.get('source_rows')}"
+            f"expected={pool_size}, actual={source_rows}"
         )
-    return inventory, training, stats
 
 
 def build_fixed_pool(
@@ -170,7 +193,7 @@ def _compile_fixed_pool(
             will_truncate = rendered_token_count > cutoff_len
             truncated_rows += will_truncate
             effective_token_count = min(rendered_token_count, cutoff_len)
-            trajectory_id = f"openthoughts-{row_index:04d}"
+            trajectory_id = _trajectory_id(row_index)
             _write_jsonl_row(
                 inventory,
                 {
@@ -241,6 +264,10 @@ def _tokenizer_batches(
         batch_chars += row_chars
     if batch:
         yield batch
+
+
+def _trajectory_id(row_index: int) -> str:
+    return f"openthoughts-{row_index:04d}"
 
 
 def _messages(conversations: object, row_index: int) -> list[dict[str, str]]:

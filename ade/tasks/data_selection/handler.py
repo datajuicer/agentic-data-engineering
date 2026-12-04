@@ -63,6 +63,24 @@ def _verify_selection_inputs(
             raise ValueError(f"SFT selection input SHA-256 mismatch for {name}")
 
 
+def _verify_loader_dataset(info_path: Path, dataset_name: str, data_path: Path) -> None:
+    # LlamaFactory opens this filename itself and splits the configured dataset
+    # name on commas. The audited data file must be the one that it will load.
+    if (info_path.parent / "dataset_info.json").resolve() != info_path:
+        raise ValueError("SFT training info_ref must point to dataset_info.json")
+    if not dataset_name.strip() or "," in dataset_name:
+        raise ValueError("SFT training requires exactly one bound dataset name")
+    info = json.loads(info_path.read_bytes())
+    entry = info.get(dataset_name.strip()) if isinstance(info, dict) else None
+    if not isinstance(entry, dict):
+        raise ValueError("SFT training dataset name is missing from dataset_info.json")
+    if entry.keys() & {"hf_hub_url", "ms_hub_url", "om_hub_url", "script_url", "cloud_file_name"}:
+        raise ValueError("SFT training dataset must load the bound local file")
+    file_name = entry.get("file_name")
+    if not isinstance(file_name, str) or (info_path.parent / file_name).resolve() != data_path:
+        raise ValueError("SFT training dataset_info.json file_name does not match data_ref")
+
+
 class SFTExecutor:
     def __init__(
         self,
@@ -926,6 +944,7 @@ class SFTExecutor:
                 {"data_ref": data_path, "info_ref": info_path,
                  "selection_ref": self.io.path_for(selection_ref)},
             )
+        _verify_loader_dataset(info_path, dataset_name, data_path)
         localized_request = copy.deepcopy(request)
         localized_request.update(
             {

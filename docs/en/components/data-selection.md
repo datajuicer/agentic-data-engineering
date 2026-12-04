@@ -24,7 +24,11 @@ New Engine bindings include the byte digests of the objects used for training
 handoff. The Engine verifies the compiled selector, inventory and training pool
 before running bootstrap selection. For a finalized selection, it verifies the
 selected examples, dataset descriptor and selection result before localizing the
-training inputs. Previously persisted bindings can still omit these digests.
+training inputs. The Engine also checks that `dataset_info.json` resolves the
+single requested dataset name to the bound local data file. LlamaFactory uses
+that descriptor to load examples, while ADE uses the bound data file for
+counts and selection audit. Previously persisted bindings can still omit the
+digests.
 
 The selector's returned ID order is the order of the materialized training
 records. New selection results record `ordered_rows_sha256` over each ID paired

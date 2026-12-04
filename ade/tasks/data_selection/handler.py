@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -45,6 +46,21 @@ class SFTBackend(Protocol):
 def _selection_rubric_json(rubric: object) -> str:
     """Validate the shared canonical process-rubric declaration."""
     return canonical_process_rubric(rubric)
+
+
+def _verify_selection_inputs(
+    expected: object, inputs: dict[str, bytes | Path]
+) -> None:
+    if not isinstance(expected, dict) or expected.keys() != inputs.keys():
+        raise ValueError("SFT selection input_sha256 fields do not match the binding")
+    for name, source in inputs.items():
+        if isinstance(source, Path):
+            with source.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            actual = hashlib.sha256(source).hexdigest()
+        if actual != expected[name]:
+            raise ValueError(f"SFT selection input SHA-256 mismatch for {name}")
 
 
 class SFTExecutor:
@@ -901,6 +917,15 @@ class SFTExecutor:
         info_path = self.io.path_for(info_ref)
         if data_path.parent != info_path.parent:
             raise ValueError("SFT dataset data and info must share an Engine directory")
+        if "input_sha256" in dataset:
+            selection_ref = str(dataset.get("selection_ref") or "")
+            if not selection_ref:
+                raise ValueError("SFT selection input_sha256 requires selection_ref")
+            _verify_selection_inputs(
+                dataset["input_sha256"],
+                {"data_ref": data_path, "info_ref": info_path,
+                 "selection_ref": self.io.path_for(selection_ref)},
+            )
         localized_request = copy.deepcopy(request)
         localized_request.update(
             {
@@ -951,6 +976,12 @@ class SFTExecutor:
         script = self.io.read_bytes(config.artifact_ref)
         inventory = self.io.read_bytes(inventory_ref)
         training = self.io.read_bytes(training_ref)
+        if "input_sha256" in dataset:
+            _verify_selection_inputs(
+                dataset["input_sha256"],
+                {"artifact_ref": script, "candidate_inventory_ref": inventory,
+                 "training_data_ref": training},
+            )
         enrichment = config.sft.get("request", {}).get("judge_enrichment", {})
         enabled = enrichment.get("enabled") if isinstance(enrichment, dict) else None
         if type(enabled) is not bool:

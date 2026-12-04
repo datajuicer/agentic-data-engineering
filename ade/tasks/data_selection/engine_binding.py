@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 
 from ade.tasks.data_selection.fixed_pool import (
@@ -52,6 +53,11 @@ def bind_engine_artifact(
     sft["dataset"] = {
         "candidate_inventory_ref": inventory_ref,
         "training_data_ref": training_ref,
+        "input_sha256": {
+            "artifact_ref": hashlib.sha256(request.compiled_content).hexdigest(),
+            "candidate_inventory_ref": hashlib.sha256(inventory).hexdigest(),
+            "training_data_ref": hashlib.sha256(training).hexdigest(),
+        },
         "dataset_name": dataset_name,
         "pool_size": pool_size,
         "select_size": select_size,
@@ -121,12 +127,20 @@ def _bind_final_realization(
             },
         }
     }
+    selection_content = _json_bytes(selection)
+    data_content = _json_bytes(selected_rows)
+    info_content = _json_bytes(dataset_info)
     training_binding = {
         "schema_version": "ade.sft_final_training_binding.v1",
         "realization_status": "final",
         "data_ref": data_ref,
         "info_ref": info_ref,
         "selection_ref": selection_ref,
+        "input_sha256": {
+            "selection_ref": hashlib.sha256(selection_content).hexdigest(),
+            "data_ref": hashlib.sha256(data_content).hexdigest(),
+            "info_ref": hashlib.sha256(info_content).hexdigest(),
+        },
         "realization_report_ref": report_ref,
         "dataset_name": dataset_name,
         "candidate_pool_identity": copy.deepcopy(candidate_pool),
@@ -141,9 +155,9 @@ def _bind_final_realization(
         input_payload=config,
         objects=(
             EngineObjectPayload(script_ref, request.compiled_content),
-            EngineObjectPayload(selection_ref, _json_bytes(selection)),
-            EngineObjectPayload(data_ref, _json_bytes(selected_rows)),
-            EngineObjectPayload(info_ref, _json_bytes(dataset_info)),
+            EngineObjectPayload(selection_ref, selection_content),
+            EngineObjectPayload(data_ref, data_content),
+            EngineObjectPayload(info_ref, info_content),
             EngineObjectPayload(report_ref, _json_bytes(realization)),
             EngineObjectPayload(
                 training_binding_ref, _json_bytes(training_binding)

@@ -20,6 +20,12 @@ the pool materializer. Blank lines do not take up a selection slot. Candidate
 IDs retain their source line positions, and the baseline verifies the row
 count and configured source pin before emitting a selection script.
 
+New Engine bindings include the byte digests of the objects used for training
+handoff. The Engine verifies the compiled selector, inventory and training pool
+before running bootstrap selection. For a finalized selection, it verifies the
+selected examples, dataset descriptor and selection result before localizing the
+training inputs. Previously persisted bindings can still omit these digests.
+
 The required entry point is:
 
 ```text

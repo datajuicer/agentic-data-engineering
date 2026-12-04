@@ -32,7 +32,7 @@ class FileEngineObjectStore:
             raise FileNotFoundError(f"Engine object does not exist: {uri}")
         return target
 
-    def write_json(self, uri: str, payload: dict[str, Any]) -> str:
+    def write_json(self, uri: str, payload: dict[str, Any] | list[Any]) -> str:
         encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
         return self.write_bytes(uri, encoded)
 
@@ -53,10 +53,10 @@ class FileEngineObjectStore:
                 pass
         return uri
 
-    def put_json(self, uri: str, payload: dict[str, Any]) -> str:
+    def put_json(self, uri: str, payload: dict[str, Any] | list[Any]) -> str:
         target = self._resolve(uri)
         if target.exists():
-            current = self.read_json(uri)
+            current = json.loads(target.read_bytes())
             if current != payload:
                 raise ValueError(f"Engine object is immutable: {uri}")
             return uri

@@ -6,6 +6,12 @@
 
 Control creates `TrainSFTCommand`, `TrainRFTCommand` or `EvaluateCommand` with scope, logical command ID, attempt ID, input reference and output URI. Task binders place compiled artifacts and resolved inputs in `FileEngineObjectStore`. `FileCommandQueue` persists work; `EngineWorker.run_once` claims a command, maintains heartbeat/progress and dispatches by command kind. It returns an EngineReceipt with output references or failure classification, not a RunState mutation.
 
+Immutable Engine writes accept an identical retry and reject different content at the
+same URI, including when publishers race. Retries of byte objects compare the
+existing content in bounded chunks. The file object store uses a same-directory
+hard link to publish immutable inputs, so its root filesystem must support hard
+links.
+
 ## Backend execution
 
 `SFTExecutor` uses the LlamaFactory adapter for training and evaluation. `RFTExecutor` uses the VERL adapter for both Reward Design and Curriculum tasks; the task binder determines reward or schedule inputs. The adapters launch against the included backend sources and configured environments. Ray execution and Coordinator GPU allocation are implemented under `ade/engine/execution/`.

@@ -33,42 +33,38 @@ class FileEngineObjectStore:
         return target
 
     def write_json(self, uri: str, payload: dict[str, Any] | list[Any]) -> str:
-        encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
-        return self.write_bytes(uri, encoded)
+        return self.write_bytes(uri, _json_bytes(payload))
 
     def write_bytes(self, uri: str, content: bytes) -> str:
-        target = self._resolve(uri)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, target)
-        finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+        _publish(self._resolve(uri), content, overwrite=True)
         return uri
 
     def put_json(self, uri: str, payload: dict[str, Any] | list[Any]) -> str:
-        target = self._resolve(uri)
-        if target.exists():
-            current = json.loads(target.read_bytes())
-            if current != payload:
-                raise ValueError(f"Engine object is immutable: {uri}")
-            return uri
-        return self.write_json(uri, payload)
+        return self._put(uri, _json_bytes(payload), json_payload=payload)
 
     def put_bytes(self, uri: str, content: bytes) -> str:
+        return self._put(uri, content)
+
+    def _put(
+        self,
+        uri: str,
+        content: bytes,
+        *,
+        json_payload: dict[str, Any] | list[Any] | None = None,
+    ) -> str:
         target = self._resolve(uri)
-        if target.exists():
-            if target.read_bytes() != content:
-                raise ValueError(f"Engine object is immutable: {uri}")
-            return uri
-        return self.write_bytes(uri, content)
+        try:
+            matches = _existing_matches(target, content, json_payload)
+        except FileNotFoundError:
+            try:
+                _publish(target, content, overwrite=False)
+            except FileExistsError:
+                matches = _existing_matches(target, content, json_payload)
+            else:
+                return uri
+        if not matches:
+            raise ValueError(f"Engine object is immutable: {uri}")
+        return uri
 
     def _resolve(self, uri: str) -> Path:
         prefix = "engine://"
@@ -81,3 +77,45 @@ class FileEngineObjectStore:
         if not target.is_relative_to(self.root):
             raise ValueError(f"Engine object URI escapes root: {uri}")
         return target
+
+
+def _json_bytes(payload: dict[str, Any] | list[Any]) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _existing_matches(
+    target: Path,
+    content: bytes,
+    json_payload: dict[str, Any] | list[Any] | None,
+) -> bool:
+    chunk_size = 1 << 20
+    with target.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size == len(content):
+            for start in range(0, len(content), chunk_size):
+                expected = content[start : start + chunk_size]
+                if stream.read(len(expected)) != expected:
+                    break
+            else:
+                if not stream.read(1):
+                    return True
+        if json_payload is None:
+            return False
+        stream.seek(0)
+        return json.load(stream) == json_payload
+
+
+def _publish(target: Path, content: bytes, *, overwrite: bool) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if overwrite:
+            os.replace(temporary, target)
+        else:
+            # Publish complete bytes without replacing a concurrent writer's object.
+            os.link(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)

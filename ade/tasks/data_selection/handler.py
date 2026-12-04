@@ -16,6 +16,7 @@ from ade.core.ranking import score_pair_sort_key
 from ade.core.dotenv import read_dotenv_value
 from ade.core.experiment import analysis_profile
 from ade.engine.checkpoints.cleanup import cleanup_checkpoint_directories
+from ade.tasks.data_selection.loader_contract import selected_dataset_entry
 from ade.tasks.data_selection.realizer import SelectionRealization, SelectionRealizer
 from ade.engine.judge_dispatcher import SelectionJudgeBatchDispatcher
 from ade.local_rubric_judge import HttpRubricJobGateway, LocalRubricJudgeClient
@@ -79,6 +80,14 @@ def _verify_loader_dataset(info_path: Path, dataset_name: str, data_path: Path) 
     file_name = entry.get("file_name")
     if not isinstance(file_name, str) or (info_path.parent / file_name).resolve() != data_path:
         raise ValueError("SFT training dataset_info.json file_name does not match data_ref")
+    if entry.get("num_samples") is not None:
+        raise ValueError("SFT training dataset_info.json must omit num_samples to preserve selection order")
+    if entry.get("split", "train") != "train" or entry.get("ranking", False) is not False:
+        raise ValueError("SFT training dataset_info.json requires the full train split without ranking")
+    selected_entry = selected_dataset_entry(file_name)
+    for field in ("formatting", "columns", "tags"):
+        if entry.get(field) != selected_entry[field]:
+            raise ValueError(f"SFT training dataset_info.json {field} differs from the selected pack format")
 
 
 class SFTExecutor:

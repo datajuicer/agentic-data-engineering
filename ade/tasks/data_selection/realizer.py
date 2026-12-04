@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, Protocol
 
+from ade.tasks.data_selection.loader_contract import selected_dataset_entry
 from ade.tasks.data_selection.ordered_rows import verify_ordered_rows
 from ade.tasks.data_selection.selection_runtime import execute_selection_async
 
@@ -69,19 +70,7 @@ class SelectionRealizer:
         io.put_json(data_ref, list(realization.selected_rows))
         io.put_json(
             info_ref,
-            {
-                dataset_name: {
-                    "file_name": "selected-examples.json",
-                    "formatting": "sharegpt",
-                    "columns": {"messages": "conversations"},
-                    "tags": {
-                        "role_tag": "from",
-                        "content_tag": "value",
-                        "user_tag": "user",
-                        "assistant_tag": "assistant",
-                    },
-                }
-            },
+            {dataset_name: selected_dataset_entry("selected-examples.json")},
         )
         return {
             "realization_status": "final",

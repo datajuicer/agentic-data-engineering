@@ -10,6 +10,7 @@ from ade.tasks.data_selection.fixed_pool import (
     build_fixed_pool_from_task,
     verify_source_sha256,
 )
+from ade.tasks.data_selection.loader_contract import selected_dataset_entry
 from ade.tasks.data_selection.ordered_rows import verify_ordered_rows
 from ade.tasks.contracts import (
     EngineArtifactBinding,
@@ -116,19 +117,7 @@ def _bind_final_realization(
     info_ref = f"{root}/dataset_info.json"
     report_ref = f"{root}/realization-report.json"
     training_binding_ref = f"{root}/training-binding.json"
-    dataset_info = {
-        dataset_name: {
-            "file_name": "selected-examples.json",
-            "formatting": "sharegpt",
-            "columns": {"messages": "conversations"},
-            "tags": {
-                "role_tag": "from",
-                "content_tag": "value",
-                "user_tag": "user",
-                "assistant_tag": "assistant",
-            },
-        }
-    }
+    dataset_info = {dataset_name: selected_dataset_entry("selected-examples.json")}
     selection_content = _json_bytes(selection)
     data_content = _json_bytes(selected_rows)
     info_content = _json_bytes(dataset_info)

@@ -15,6 +15,11 @@ training binding. Existing configs can omit the pin. A changed source at the sam
 path then rebuilds the cache on the next materialization; pin the digest for
 comparisons that require a stable pool across materializations.
 
+Pool cache keys also include the tokenizer files and chat templates for the
+supported local fast tokenizer layouts. Updating those files in place triggers
+a rebuild. Configurations outside these local layouts compile the pool each
+time so cached token counts do not depend on unresolved tokenizer files.
+
 The deterministic random baseline scans the same physical JSONL records as
 the pool materializer. Blank lines do not take up a selection slot. Candidate
 IDs retain their source line positions, and the baseline verifies the row

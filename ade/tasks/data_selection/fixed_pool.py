@@ -17,6 +17,15 @@ THINKING_TOKENS = ("<think>", "</think>")
 _SOURCE_DIGEST_FIELD = "fixed_training_data_sha256"
 _TOKENIZER_BATCH_ROWS = 128
 _TOKENIZER_BATCH_CHARS = 256 * 1024
+_CACHEABLE_TOKENIZER_CLASSES = {"PreTrainedTokenizerFast", "Qwen2Tokenizer", "Qwen2TokenizerFast"}
+_TOKENIZER_FILES = (
+    "added_tokens.json",
+    "chat_template.jinja",
+    "merges.txt",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "vocab.json",
+)
 
 
 def normalize_source_sha256(value: object) -> str:
@@ -118,19 +127,50 @@ def build_fixed_pool(
         source_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     if expected_sha256 is not None:
         verify_source_sha256(source_sha256, expected_sha256)
-    inventory, training, stats = _build_fixed_pool_cached(
-        source_path, model_path, system_prompt, cutoff_len, source_sha256
+    tokenizer_sha256 = _local_tokenizer_sha256(model_path)
+    build = _build_fixed_pool_cached if tokenizer_sha256 is not None else _build_fixed_pool_checked
+    inventory, training, stats = build(
+        source_path, model_path, system_prompt, cutoff_len, source_sha256, tokenizer_sha256
     )
     return inventory, training, stats.copy()
 
 
-@lru_cache(maxsize=8)
-def _build_fixed_pool_cached(
+def _local_tokenizer_sha256(model_path: str) -> str | None:
+    """Fingerprint the supported local fast tokenizer layouts used by this task."""
+    root = Path(model_path)
+    if not (root / "tokenizer.json").is_file() or not (root / "tokenizer_config.json").is_file():
+        return None
+    config_bytes = (root / "tokenizer_config.json").read_bytes()
+    tokenizer_config = json.loads(config_bytes)
+    if (
+        tokenizer_config.get("tokenizer_class") not in _CACHEABLE_TOKENIZER_CLASSES
+        or tokenizer_config.get("auto_map")
+        or tokenizer_config.get("fast_tokenizer_files")
+    ):
+        return None
+    model_config_path = root / "config.json"
+    model_config = model_config_path.read_bytes() if model_config_path.is_file() else b""
+    if model_config and json.loads(model_config).get("auto_map"):
+        return None
+    file_hashes = {"tokenizer_config.json": hashlib.sha256(config_bytes).hexdigest()}
+    if model_config:
+        file_hashes["config.json"] = hashlib.sha256(model_config).hexdigest()
+    paths = [root / name for name in _TOKENIZER_FILES]
+    paths.extend((root / "additional_chat_templates").glob("*.jinja"))
+    for path in paths:
+        if path.is_file():
+            with path.open("rb") as stream:
+                file_hashes[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashlib.sha256(json.dumps(file_hashes, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _build_fixed_pool_checked(
     source_path: str,
     model_path: str,
     system_prompt: str,
     cutoff_len: int,
     source_sha256: str,
+    tokenizer_sha256: str | None,
 ) -> tuple[bytes, bytes, dict[str, int | str]]:
     with FileIO(source_path, "r") as source:
         reader = _HashingReader(source)
@@ -139,7 +179,12 @@ def _build_fixed_pool_cached(
         if reader.digest.hexdigest() != source_sha256:
             raise ValueError("Data Selection fixed pool changed while it was being read")
     inventory, training, stats = result
+    if tokenizer_sha256 is not None and _local_tokenizer_sha256(model_path) != tokenizer_sha256:
+        raise ValueError("Data Selection tokenizer changed while the fixed pool was being compiled")
     return inventory, training, {_SOURCE_DIGEST_FIELD: source_sha256, **stats}
+
+
+_build_fixed_pool_cached = lru_cache(maxsize=8)(_build_fixed_pool_checked)
 
 
 class _HashingReader(RawIOBase):

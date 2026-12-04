@@ -15,6 +15,7 @@ from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 
 CANONICAL_SFT_CUTOFF_LEN = 16_384
 THINKING_TOKENS = ("<think>", "</think>")
+TOKENIZER_FILES_SHA256 = "tokenizer_files_sha256"
 _SOURCE_DIGEST_FIELD = "fixed_training_data_sha256"
 _TOKENIZER_BATCH_ROWS = 128
 _TOKENIZER_BATCH_CHARS = 256 * 1024
@@ -135,7 +136,7 @@ def build_fixed_pool(
         source_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     if expected_sha256 is not None:
         verify_source_sha256(source_sha256, expected_sha256)
-    tokenizer_sha256 = _local_tokenizer_sha256(model_path)
+    tokenizer_sha256 = local_tokenizer_sha256(model_path)
     build = _build_fixed_pool_cached if tokenizer_sha256 is not None else _build_fixed_pool_checked
     inventory, training, stats = build(
         source_path, model_path, system_prompt, cutoff_len, source_sha256, tokenizer_sha256
@@ -143,7 +144,7 @@ def build_fixed_pool(
     return inventory, training, stats.copy()
 
 
-def _local_tokenizer_sha256(model_path: str) -> str | None:
+def local_tokenizer_sha256(model_path: str | Path) -> str | None:
     """Fingerprint the supported local fast tokenizer layouts used by this task."""
     root = Path(model_path)
     if not (root / "tokenizer.json").is_file() or not (root / "tokenizer_config.json").is_file():
@@ -187,8 +188,10 @@ def _build_fixed_pool_checked(
         if reader.digest.hexdigest() != source_sha256:
             raise ValueError("Data Selection fixed pool changed while it was being read")
     inventory, training, stats = result
-    if tokenizer_sha256 is not None and _local_tokenizer_sha256(model_path) != tokenizer_sha256:
-        raise ValueError("Data Selection tokenizer changed while the fixed pool was being compiled")
+    if tokenizer_sha256 is not None:
+        if local_tokenizer_sha256(model_path) != tokenizer_sha256:
+            raise ValueError("Data Selection tokenizer changed while the fixed pool was being compiled")
+        stats[TOKENIZER_FILES_SHA256] = tokenizer_sha256
     return inventory, training, {_SOURCE_DIGEST_FIELD: source_sha256, **stats}
 
 

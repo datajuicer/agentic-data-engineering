@@ -19,6 +19,11 @@ Pool cache keys also include the tokenizer files and chat templates for the
 supported local fast tokenizer layouts. Updating those files in place triggers
 a rebuild. Configurations outside these local layouts compile the pool each
 time so cached token counts do not depend on unresolved tokenizer files.
+For the same local tokenizer layouts, the resolved SFT prompt contract and
+candidate pool record the tokenizer file digest. Binding checks that the
+pool used the resolved tokenizer. Training checks the source and, when model
+staging is enabled, the copy on each scheduled worker. Existing resolved
+contracts without this digest still follow the original prompt checks.
 The process caches up to eight pool versions and 256 MiB of inventory and
 training records, evicting the least recently used versions as needed. A
 single pool above the byte limit is still compiled and returned on request.

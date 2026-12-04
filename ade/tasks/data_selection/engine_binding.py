@@ -7,6 +7,7 @@ import hashlib
 import json
 
 from ade.tasks.data_selection.fixed_pool import (
+    TOKENIZER_FILES_SHA256,
     build_fixed_pool_from_task,
     verify_source_sha256,
 )
@@ -48,6 +49,7 @@ def bind_engine_artifact(
         )
 
     inventory, training, pool_stats = build_fixed_pool_from_task(request.task_config)
+    _verify_pool_tokenizer(sft, pool_stats)
     root = request.binding_uri.rstrip("/")
     script_ref = f"{root}/selection.py"
     inventory_ref = f"{root}/source/candidate_inventory.jsonl"
@@ -100,8 +102,9 @@ def _bind_final_realization(
         or not isinstance(candidate_pool, dict)
     ):
         raise ValueError("Data Selection final realization payload is incomplete")
+    pool_stats = candidate_pool.get("stats")
+    _verify_pool_tokenizer(sft, pool_stats)
     if "fixed_training_data_sha256" in task_data:
-        pool_stats = candidate_pool.get("stats")
         source_sha256 = (
             pool_stats.get("fixed_training_data_sha256")
             if isinstance(pool_stats, dict)
@@ -159,6 +162,15 @@ def _bind_final_realization(
 
 def _json_bytes(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _verify_pool_tokenizer(sft: dict[str, object], pool_stats: object) -> None:
+    request = sft.get("request")
+    contract = request.get("training_prompt_contract") if isinstance(request, dict) else None
+    if isinstance(contract, dict) and TOKENIZER_FILES_SHA256 in contract:
+        actual = pool_stats.get(TOKENIZER_FILES_SHA256) if isinstance(pool_stats, dict) else None
+        if actual != contract[TOKENIZER_FILES_SHA256]:
+            raise ValueError("Data Selection pool tokenizer does not match the SFT prompt contract")
 
 
 def _required_text(value: dict[str, object], key: str, owner: str) -> str:

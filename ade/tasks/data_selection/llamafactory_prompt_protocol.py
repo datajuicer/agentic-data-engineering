@@ -12,6 +12,8 @@ from typing import Any, Mapping
 
 import yaml
 
+from ade.tasks.data_selection.fixed_pool import TOKENIZER_FILES_SHA256, local_tokenizer_sha256
+
 
 _SUPPORTED_TEMPLATE = "qwen"
 _EXPECTED_SLOTS = {
@@ -123,7 +125,7 @@ def resolve_sft_prompt_contract(
             "ADE SFT requires the native and LlamaFactory resolved EOS token to agree"
         )
 
-    return {
+    contract = {
         "schema_version": "ade.sft_prompt_contract.v1",
         "system_prompt": copy.deepcopy(dict(system_prompt)),
         "data_protocol": {
@@ -158,6 +160,10 @@ def resolve_sft_prompt_contract(
             "assistant_terminator_label": "train",
         },
     }
+    tokenizer_sha256 = local_tokenizer_sha256(model)
+    if tokenizer_sha256 is not None:
+        contract[TOKENIZER_FILES_SHA256] = tokenizer_sha256
+    return contract
 
 
 def native_tokenizer_prompt_metadata(model_path: str | Path) -> dict[str, str]:
@@ -199,6 +205,11 @@ def validate_sft_prompt_contract(request: Mapping[str, Any]) -> None:
             request, "prompt_protocol", "SFT request"
         ),
     )
+    if TOKENIZER_FILES_SHA256 not in expected:
+        # Previously resolved experiments may omit the file fingerprint.
+        actual.pop(TOKENIZER_FILES_SHA256, None)
+    elif actual.get(TOKENIZER_FILES_SHA256) != expected[TOKENIZER_FILES_SHA256]:
+        raise ValueError("SFT tokenizer files changed after experiment compilation")
     if actual != dict(expected):
         raise ValueError(
             "SFT training prompt contract changed after experiment compilation"

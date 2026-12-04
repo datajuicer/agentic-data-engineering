@@ -45,6 +45,7 @@ from ade.engine.telemetry.training import (
     export_exact_wandb_telemetry,
 )
 from ade.engine.execution.coordinator_resources import validate_coordinator_workload_request
+from ade.tasks.data_selection.fixed_pool import TOKENIZER_FILES_SHA256, local_tokenizer_sha256
 
 
 CHECKPOINT_RE = re.compile(r"^checkpoint-(\d+)$")
@@ -426,7 +427,7 @@ def model_stage_task(stage_request: dict[str, Any]) -> dict[str, Any]:
     from ade.engine.checkpoints.cache import stage_checkpoint_if_enabled
 
     staged = stage_checkpoint_if_enabled(stage_request)
-    return {
+    receipt = {
         "node_id": str(ray.get_runtime_context().get_node_id()),
         "node_ip": ray.util.get_node_ip_address(),
         "hostname": socket.gethostname(),
@@ -435,6 +436,9 @@ def model_stage_task(stage_request: dict[str, Any]) -> dict[str, Any]:
         "cache_hit": bool(staged.get("checkpoint_staging_cache_hit")),
         "elapsed_seconds": float(staged.get("checkpoint_staging_elapsed_seconds") or 0.0),
     }
+    if stage_request.get(TOKENIZER_FILES_SHA256) is not None:
+        receipt[TOKENIZER_FILES_SHA256] = local_tokenizer_sha256(staged["checkpoint_path"])
+    return receipt
 
 
 @ray.remote(num_cpus=0)
@@ -484,6 +488,7 @@ def stage_model_on_gpu_nodes(
         raise RuntimeError("artifact cache cleanup found no alive Ray GPU nodes")
     if not nodes:
         raise RuntimeError("model staging found no alive Ray GPU nodes")
+    tokenizer_sha256 = _expected_sft_tokenizer(request) if model_field == "model" else None
     stage_request = {
         "checkpoint_path": model_path,
         "checkpoint_staging": True,
@@ -496,6 +501,7 @@ def stage_model_on_gpu_nodes(
         or request.get("run_id")
         or request.get("agent_task_id"),
         "staging_consumer_id": request.get("staging_consumer_id"),
+        TOKENIZER_FILES_SHA256: tokenizer_sha256,
     }
     refs = [
         model_stage_task.options(
@@ -507,6 +513,10 @@ def stage_model_on_gpu_nodes(
         for node in nodes
     ]
     staged_nodes = sorted(ray.get(refs), key=lambda item: str(item["node_ip"]))
+    if tokenizer_sha256 is not None:
+        for node in staged_nodes:
+            if node.get(TOKENIZER_FILES_SHA256) != tokenizer_sha256:
+                raise ValueError(f"SFT staged tokenizer files do not match on Ray node {node['node_id']}")
     targets = {str(item["target"]) for item in staged_nodes}
     if len(targets) != 1:
         raise RuntimeError(f"model staging produced inconsistent node-local paths: {targets}")
@@ -521,6 +531,11 @@ def stage_model_on_gpu_nodes(
         "target": staged[model_field],
         "nodes": staged_nodes,
     }
+
+
+def _expected_sft_tokenizer(request: dict[str, Any]) -> str | None:
+    contract = request.get("training_prompt_contract")
+    return contract.get(TOKENIZER_FILES_SHA256) if isinstance(contract, dict) else None
 
 
 def placement_group_node_ids(placement_group_handle) -> tuple[str, ...]:
@@ -883,12 +898,21 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     # The staged model path is node-local.  Prompt validation runs in the
     # Engine process before LlamaFactory starts, so validate against the
     # shared source path while retaining the staged path for training workers.
+    # Cluster staging checks each node's copy before returning to this process.
     validation_request = request
     source_model_path = request.get("source_model_path")
     if source_model_path:
         validation_request = dict(request)
         validation_request["model"] = source_model_path
     validate_sft_prompt_contract(validation_request)
+    tokenizer_sha256 = _expected_sft_tokenizer(request)
+    if (
+        source_model_path
+        and tokenizer_sha256 is not None
+        and not request.get("gpu_lease_placement_group_id")
+        and local_tokenizer_sha256(request["model"]) != tokenizer_sha256
+    ):
+        raise ValueError("SFT staged tokenizer files do not match on the local worker")
     project_root = Path(request["project_root"]).resolve()
     project_root = _add_baseline_path(project_root)
 

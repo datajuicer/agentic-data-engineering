@@ -26,6 +26,15 @@ before running bootstrap selection. For a finalized selection, it verifies the
 selected examples, dataset descriptor and selection result before localizing the
 training inputs. Previously persisted bindings can still omit these digests.
 
+The selector's returned ID order is the order of the materialized training
+records. New selection results record `ordered_rows_sha256` over each ID paired
+with its training record in that order. Both the Controller's final binding
+and the Engine's bootstrap publication check this receipt before publishing
+the SFT inputs. `selected_groups` records canonical group membership, and its
+positions may differ from `selected_ids`. Older realizations without an ordered
+receipt remain readable. Retrying an identical bootstrap selection preserves
+an already-published legacy selection file.
+
 The required entry point is:
 
 ```text

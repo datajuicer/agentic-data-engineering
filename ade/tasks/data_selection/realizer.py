@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, Protocol
 
+from ade.tasks.data_selection.ordered_rows import verify_ordered_rows
 from ade.tasks.data_selection.selection_runtime import execute_selection_async
 
 
@@ -12,6 +13,8 @@ JudgeBatch = Callable[[list[dict[str, object]]], Awaitable[list[dict[str, object
 
 
 class SelectionObjectStore(Protocol):
+    def read_json(self, uri: str) -> dict[str, object]: ...
+
     def put_json(self, uri: str, value: object) -> None: ...
 
 
@@ -54,11 +57,15 @@ class SelectionRealizer:
     ) -> dict[str, object]:
         if not dataset_name:
             raise ValueError("SFT selection requires dataset_name")
+        verify_ordered_rows(realization.selection, realization.selected_rows)
         root = root_uri.rstrip("/")
         selection_ref = f"{root}/selection-result.json"
         data_ref = f"{root}/selected-examples.json"
         info_ref = f"{root}/dataset_info.json"
-        io.put_json(selection_ref, realization.selection)
+        selection = realization.selection
+        if "ordered_rows_sha256" in selection:
+            selection = _preserve_legacy_selection(io, selection_ref, selection)
+        io.put_json(selection_ref, selection)
         io.put_json(data_ref, list(realization.selected_rows))
         io.put_json(
             info_ref,
@@ -85,3 +92,16 @@ class SelectionRealizer:
             "dataset_name": dataset_name,
             "pool_stats": dict(pool_stats),
         }
+
+
+def _preserve_legacy_selection(
+    io: SelectionObjectStore, uri: str, selection: dict[str, object]
+) -> dict[str, object]:
+    try:
+        existing = io.read_json(uri)
+    except FileNotFoundError:
+        return selection
+    if "ordered_rows_sha256" in existing:
+        return selection
+    legacy = {key: value for key, value in selection.items() if key != "ordered_rows_sha256"}
+    return existing if existing == legacy else selection

@@ -10,6 +10,7 @@ from ade.tasks.data_selection.fixed_pool import (
     build_fixed_pool_from_task,
     verify_source_sha256,
 )
+from ade.tasks.data_selection.ordered_rows import verify_ordered_rows
 from ade.tasks.contracts import (
     EngineArtifactBinding,
     EngineArtifactBindingRequest,
@@ -106,6 +107,7 @@ def _bind_final_realization(
             else None
         )
         verify_source_sha256(source_sha256, task_data["fixed_training_data_sha256"])
+    verify_ordered_rows(selection, selected_rows)
 
     root = f"{request.binding_uri.rstrip('/')}/final-realization"
     script_ref = f"{root}/selection.py"

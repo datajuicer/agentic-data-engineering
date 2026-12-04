@@ -8,6 +8,7 @@ from copy import deepcopy
 import json
 
 from ade.tasks.data_selection.jsonl import iter_jsonl_lines
+from ade.tasks.data_selection.ordered_rows import ordered_rows_sha256
 from ade.tasks.data_selection.selection_contract import (
     validate_selection_source,
 )
@@ -188,6 +189,7 @@ def _materialize(
     selection = {
         "schema_version": "1",
         "selected_ids": selected_ids,
+        "ordered_rows_sha256": ordered_rows_sha256(selected_ids, selected_rows),
         "selection_size": len(selected_ids),
         "selected_groups": canonical_groups,
         "total_tokens": total_tokens,

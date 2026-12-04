@@ -28,10 +28,10 @@ training inputs. The Engine also checks that `dataset_info.json` resolves the
 single requested dataset name to the bound local data file, with the ADE
 ShareGPT fields and the full training split in selection order. Dataset
 `num_samples`, recipe `max_samples`, and nonzero `val_size` would change these
-rows. A recipe `tokenized_path` can load an earlier pack instead. ADE checks
-the recipe during compilation and before training, so the dataset audited by
-the Engine is the one sent to preprocessing. Previously persisted bindings
-can still omit the digests.
+rows. A recipe `tokenized_path` can load an earlier pack. ADE checks the recipe
+during compilation and before training. The canonical SFT loader uses one
+unpacked sequence per selected example, with `streaming`, `packing`, and
+`neat_packing` disabled. Previously persisted bindings can still omit the digests.
 
 The selector's returned ID order is the order of the materialized training
 records. New selection results record `ordered_rows_sha256` over each ID paired

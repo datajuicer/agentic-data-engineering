@@ -44,6 +44,11 @@ def resolve_sft_prompt_contract(
             raise ValueError(f"SFT recipe must omit {key} to consume the bound training pack")
     if recipe_config.get("val_size", 0) != 0:
         raise ValueError("SFT recipe val_size must be zero to consume the full training pack")
+    for key in ("streaming", "packing", "neat_packing"):
+        if recipe_config.get(key) not in (None, False):
+            raise ValueError(
+                f"SFT recipe {key} must be disabled to preserve the ordered unpacked training pack"
+            )
     template_name = _required_text(recipe_config, "template", "SFT recipe")
     if template_name != _SUPPORTED_TEMPLATE:
         raise ValueError(

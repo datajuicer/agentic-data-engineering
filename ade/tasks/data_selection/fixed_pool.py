@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future
 import hashlib
 from io import BufferedReader, BytesIO, FileIO, RawIOBase
 import json
@@ -24,6 +25,7 @@ _POOL_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _PoolArtifacts = tuple[bytes, bytes, dict[str, int | str]]
 _PoolCacheKey = tuple[str, str, str, int, str, str]
 _fixed_pool_cache: OrderedDict[_PoolCacheKey, _PoolArtifacts] = OrderedDict()
+_fixed_pool_builds: dict[_PoolCacheKey, Future[_PoolArtifacts]] = {}
 _fixed_pool_cache_bytes = 0
 _fixed_pool_cache_lock = Lock()
 _CACHEABLE_TOKENIZER_CLASSES = {"PreTrainedTokenizerFast", "Qwen2Tokenizer", "Qwen2TokenizerFast"}
@@ -211,28 +213,39 @@ def _build_fixed_pool_cached(
         if cached is not None:
             _fixed_pool_cache.move_to_end(key)
             return cached
+        pending = _fixed_pool_builds.get(key)
+        build_here = pending is None
+        if pending is None:
+            pending = Future()
+            _fixed_pool_builds[key] = pending
 
     # Compile outside the lock so different pool versions can be built concurrently.
-    inventory, training, stats = _build_fixed_pool_checked(*key)
-    size = len(inventory) + len(training)
-    result = (inventory, training, stats)
-    if size > _POOL_CACHE_MAX_BYTES:
-        return result
+    if not build_here:
+        return pending.result()
 
-    with _fixed_pool_cache_lock:
-        cached = _fixed_pool_cache.get(key)
-        if cached is not None:
-            _fixed_pool_cache.move_to_end(key)
-            return cached
-        while (
-            len(_fixed_pool_cache) >= _POOL_CACHE_MAX_ENTRIES
-            or _fixed_pool_cache_bytes + size > _POOL_CACHE_MAX_BYTES
-        ):
-            _, (old_inventory, old_training, _) = _fixed_pool_cache.popitem(last=False)
-            _fixed_pool_cache_bytes -= len(old_inventory) + len(old_training)
-        _fixed_pool_cache[key] = result
-        _fixed_pool_cache_bytes += size
-    return result
+    try:
+        result = _build_fixed_pool_checked(*key)
+        size = len(result[0]) + len(result[1])
+        if size <= _POOL_CACHE_MAX_BYTES:
+            with _fixed_pool_cache_lock:
+                while (
+                    len(_fixed_pool_cache) >= _POOL_CACHE_MAX_ENTRIES
+                    or _fixed_pool_cache_bytes + size > _POOL_CACHE_MAX_BYTES
+                ):
+                    _, (old_inventory, old_training, _) = _fixed_pool_cache.popitem(last=False)
+                    _fixed_pool_cache_bytes -= len(old_inventory) + len(old_training)
+                _fixed_pool_cache[key] = result
+                _fixed_pool_cache_bytes += size
+    except BaseException as error:
+        with _fixed_pool_cache_lock:
+            del _fixed_pool_builds[key]
+            pending.set_exception(error)
+        raise
+    else:
+        with _fixed_pool_cache_lock:
+            del _fixed_pool_builds[key]
+            pending.set_result(result)
+        return result
 
 
 class _HashingReader(RawIOBase):

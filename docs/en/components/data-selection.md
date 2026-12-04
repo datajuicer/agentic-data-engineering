@@ -27,6 +27,9 @@ contracts without this digest still follow the original prompt checks.
 The process caches up to eight pool versions and 256 MiB of inventory and
 training records, evicting the least recently used versions as needed. A
 single pool above the byte limit is still compiled and returned on request.
+Concurrent requests in the same process share an in-progress build for the
+same cache key, including oversized pools. Failed builds do not enter the
+cache and can be retried.
 
 The deterministic random baseline scans the same physical JSONL records as
 the pool materializer. Blank lines do not take up a selection slot. Candidate

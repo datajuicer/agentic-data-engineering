@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from collections import OrderedDict
 import hashlib
 from io import BufferedReader, BytesIO, FileIO, RawIOBase
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Any, BinaryIO, Iterator, Mapping
 
 from ade.tasks.data_selection.jsonl import iter_jsonl_lines
@@ -17,6 +18,13 @@ THINKING_TOKENS = ("<think>", "</think>")
 _SOURCE_DIGEST_FIELD = "fixed_training_data_sha256"
 _TOKENIZER_BATCH_ROWS = 128
 _TOKENIZER_BATCH_CHARS = 256 * 1024
+_POOL_CACHE_MAX_ENTRIES = 8
+_POOL_CACHE_MAX_BYTES = 256 * 1024 * 1024
+_PoolArtifacts = tuple[bytes, bytes, dict[str, int | str]]
+_PoolCacheKey = tuple[str, str, str, int, str, str]
+_fixed_pool_cache: OrderedDict[_PoolCacheKey, _PoolArtifacts] = OrderedDict()
+_fixed_pool_cache_bytes = 0
+_fixed_pool_cache_lock = Lock()
 _CACHEABLE_TOKENIZER_CLASSES = {"PreTrainedTokenizerFast", "Qwen2Tokenizer", "Qwen2TokenizerFast"}
 _TOKENIZER_FILES = (
     "added_tokens.json",
@@ -184,7 +192,44 @@ def _build_fixed_pool_checked(
     return inventory, training, {_SOURCE_DIGEST_FIELD: source_sha256, **stats}
 
 
-_build_fixed_pool_cached = lru_cache(maxsize=8)(_build_fixed_pool_checked)
+def _build_fixed_pool_cached(
+    source_path: str,
+    model_path: str,
+    system_prompt: str,
+    cutoff_len: int,
+    source_sha256: str,
+    tokenizer_sha256: str,
+) -> _PoolArtifacts:
+    global _fixed_pool_cache_bytes
+
+    key = (source_path, model_path, system_prompt, cutoff_len, source_sha256, tokenizer_sha256)
+    with _fixed_pool_cache_lock:
+        cached = _fixed_pool_cache.get(key)
+        if cached is not None:
+            _fixed_pool_cache.move_to_end(key)
+            return cached
+
+    # Compile outside the lock so different pool versions can be built concurrently.
+    inventory, training, stats = _build_fixed_pool_checked(*key)
+    size = len(inventory) + len(training)
+    result = (inventory, training, stats)
+    if size > _POOL_CACHE_MAX_BYTES:
+        return result
+
+    with _fixed_pool_cache_lock:
+        cached = _fixed_pool_cache.get(key)
+        if cached is not None:
+            _fixed_pool_cache.move_to_end(key)
+            return cached
+        while (
+            len(_fixed_pool_cache) >= _POOL_CACHE_MAX_ENTRIES
+            or _fixed_pool_cache_bytes + size > _POOL_CACHE_MAX_BYTES
+        ):
+            _, (old_inventory, old_training, _) = _fixed_pool_cache.popitem(last=False)
+            _fixed_pool_cache_bytes -= len(old_inventory) + len(old_training)
+        _fixed_pool_cache[key] = result
+        _fixed_pool_cache_bytes += size
+    return result
 
 
 class _HashingReader(RawIOBase):

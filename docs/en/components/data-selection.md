@@ -19,6 +19,9 @@ Pool cache keys also include the tokenizer files and chat templates for the
 supported local fast tokenizer layouts. Updating those files in place triggers
 a rebuild. Configurations outside these local layouts compile the pool each
 time so cached token counts do not depend on unresolved tokenizer files.
+The process caches up to eight pool versions and 256 MiB of inventory and
+training records, evicting the least recently used versions as needed. A
+single pool above the byte limit is still compiled and returned on request.
 
 The deterministic random baseline scans the same physical JSONL records as
 the pool materializer. Blank lines do not take up a selection slot. Candidate

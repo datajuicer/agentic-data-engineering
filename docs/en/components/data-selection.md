@@ -51,7 +51,10 @@ ShareGPT fields and the full training split in selection order. Dataset
 rows. A recipe `tokenized_path` can load an earlier pack. ADE checks the recipe
 during compilation and before training. The canonical SFT loader uses one
 unpacked sequence per selected example, with `streaming`, `packing`, and
-`neat_packing` disabled. Previously persisted bindings can still omit the digests.
+`neat_packing` disabled. The training DataLoader keeps the final partial
+batch. ADE rejects recipes that enable `dataloader_drop_last` during
+compilation and launch validation. Previously persisted bindings can still omit
+the digests.
 The launcher applies the Engine's runtime overrides to the parsed recipe that
 passed validation, then writes a new YAML mapping. Quoted keys, comments and
 layout do not affect those overrides. The contract still identifies the exact

@@ -61,6 +61,9 @@ the SFT inputs. `selected_groups` records canonical group membership, and its
 positions may differ from `selected_ids`. Older realizations without an ordered
 receipt remain readable. Retrying an identical bootstrap selection preserves
 an already-published legacy selection file.
+When an ordered receipt is part of a byte-verified binding, SFT uses its
+validated row count for checkpoint scheduling. Legacy bindings can still
+count the rows directly in the training file.
 
 The required entry point is:
 

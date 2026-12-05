@@ -25,6 +25,9 @@ def verify_ordered_rows(
 ) -> None:
     if "ordered_rows_sha256" not in selection:
         return  # Accept realizations persisted before ordered rows were recorded.
+    count = selection.get("selection_size")
+    if type(count) is not int or count != len(rows):
+        raise ValueError("Data Selection receipt size does not match its training rows")
     ids = selection.get("selected_ids")
     if (
         not isinstance(ids, list)
@@ -35,3 +38,15 @@ def verify_ordered_rows(
         raise ValueError("Data Selection ordered rows require unique trajectory IDs")
     if ordered_rows_sha256(ids, rows) != selection["ordered_rows_sha256"]:
         raise ValueError("Data Selection ordered rows SHA-256 mismatch")
+
+
+def verified_selection_size(selection_bytes: bytes) -> int | None:
+    """Read the row count from a byte-verified ordered selection receipt."""
+    selection = json.loads(selection_bytes)
+    if not isinstance(selection, dict) or "ordered_rows_sha256" not in selection:
+        return None
+    ids = selection.get("selected_ids")
+    count = selection.get("selection_size")
+    if type(count) is not int or count <= 0 or not isinstance(ids, list) or len(ids) != count:
+        raise ValueError("SFT ordered selection receipt has an invalid row count")
+    return count

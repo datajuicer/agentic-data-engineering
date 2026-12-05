@@ -933,8 +933,9 @@ def _run_train_task_with_data(request: dict[str, Any]) -> dict[str, Any]:
     log_path = log_dir / f"{safe_log_part(log_prefix)}.log"
     stop_file = Path(request["stop_file"]).resolve()
 
-    data_file = Path(request["data_file"]).resolve()
-    train_count = read_record_count(data_file)
+    train_count = request.get("bound_selection_size") if request.get("bound_dataset_sha256") else None
+    if train_count is None:
+        train_count = read_record_count(request["data_file"])
     per_device_batch_size = int(request["per_device_train_batch_size"])
     grad_accum = int(request["gradient_accumulation_steps"])
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")

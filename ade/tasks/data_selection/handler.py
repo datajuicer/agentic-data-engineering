@@ -17,6 +17,7 @@ from ade.core.dotenv import read_dotenv_value
 from ade.core.experiment import analysis_profile
 from ade.engine.checkpoints.cleanup import cleanup_checkpoint_directories
 from ade.tasks.data_selection.loader_contract import verify_loader_dataset
+from ade.tasks.data_selection.ordered_rows import verified_selection_size
 from ade.tasks.data_selection.realizer import SelectionRealization, SelectionRealizer
 from ade.engine.judge_dispatcher import SelectionJudgeBatchDispatcher
 from ade.local_rubric_judge import HttpRubricJobGateway, LocalRubricJudgeClient
@@ -918,22 +919,28 @@ class SFTExecutor:
         info_path = self.io.path_for(info_ref)
         if data_path.parent != info_path.parent:
             raise ValueError("SFT dataset data and info must share an Engine directory")
+        selection_size = None
         if "input_sha256" in dataset:
             selection_ref = str(dataset.get("selection_ref") or "")
             if not selection_ref:
                 raise ValueError("SFT selection input_sha256 requires selection_ref")
+            selection_bytes = self.io.read_bytes(selection_ref)
             _verify_selection_inputs(
                 dataset["input_sha256"],
                 {"data_ref": data_path, "info_ref": info_path,
-                 "selection_ref": self.io.path_for(selection_ref)},
+                 "selection_ref": selection_bytes},
             )
+            selection_size = verified_selection_size(selection_bytes)
         verify_loader_dataset(info_path, dataset_name, data_path)
         localized_request = copy.deepcopy(request)
         localized_request.pop("bound_dataset_sha256", None)
+        localized_request.pop("bound_selection_size", None)
         if "input_sha256" in dataset:
             localized_request["bound_dataset_sha256"] = {
                 key: dataset["input_sha256"][key] for key in ("data_ref", "info_ref")
             }
+        if selection_size is not None:
+            localized_request["bound_selection_size"] = selection_size
         localized_request.update(
             {
                 "data_file": str(data_path),

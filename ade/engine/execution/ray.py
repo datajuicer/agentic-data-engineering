@@ -938,8 +938,11 @@ def _run_train_task_with_data(request: dict[str, Any]) -> dict[str, Any]:
         train_count = read_record_count(request["data_file"])
     per_device_batch_size = int(request["per_device_train_batch_size"])
     grad_accum = int(request["gradient_accumulation_steps"])
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    world_size = len([part for part in visible.split(",") if part.strip()]) or int(request.get("train_gpus", 8))
+    # The Ray launcher uses the lease width and the local launcher narrows
+    # device visibility to the requested count. The Engine's mask can differ.
+    world_size = int(request.get("train_gpus", 1))
+    if world_size < 1:
+        raise ValueError("train_gpus must be positive")
     effective_batch_size = per_device_batch_size * grad_accum * world_size
     steps_per_epoch = max(1, math.ceil(train_count / effective_batch_size))
 
@@ -1002,7 +1005,7 @@ def _run_train_task_with_data(request: dict[str, Any]) -> dict[str, Any]:
     if deepspeed_match:
         updates["deepspeed"] = _resolve_llamafactory_path(project_root, deepspeed_match.group(1))
     if request.get("use_ray_training"):
-        updates["ray_num_workers"] = int(request.get("train_gpus", 1))
+        updates["ray_num_workers"] = world_size
         updates["ray_init_kwargs"] = {
             "address": "auto",
             "ignore_reinit_error": True,

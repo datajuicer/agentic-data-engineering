@@ -35,10 +35,26 @@ def resolve_sft_prompt_contract(
 ) -> dict[str, Any]:
     """Resolve and verify the one prompt shape supported by ADE SFT."""
 
+    return _resolve_sft_prompt_contract(
+        project_root=project_root,
+        recipe_bytes=Path(recipe_path).resolve().read_bytes(),
+        model_path=model_path,
+        prompt_protocol=prompt_protocol,
+    )
+
+
+def _resolve_sft_prompt_contract(
+    *,
+    project_root: str | Path,
+    recipe_bytes: bytes,
+    model_path: str | Path,
+    prompt_protocol: Mapping[str, Any],
+) -> dict[str, Any]:
     root = Path(project_root).resolve()
-    recipe = Path(recipe_path).resolve()
     model = Path(model_path).resolve()
-    recipe_config = _yaml_mapping(recipe, "SFT recipe")
+    recipe_config = yaml.safe_load(recipe_bytes.decode("utf-8"))
+    if not isinstance(recipe_config, dict):
+        raise ValueError("SFT recipe must be a YAML mapping")
     if recipe_config.get("stage") != "sft":
         raise ValueError("SFT recipe stage must be sft")
     for key in ("tokenized_path", "max_samples"):
@@ -146,7 +162,7 @@ def resolve_sft_prompt_contract(
             "name": template_name,
             "implementation_version": _llamafactory_version(version_source),
             "implementation_sha256": _sha256(template_source),
-            "recipe_sha256": _sha256(recipe),
+            "recipe_sha256": hashlib.sha256(recipe_bytes).hexdigest(),
             "replace_eos": replace_eos,
             "source_eos_token": source_eos,
             "resolved_eos_token": resolved_eos,
@@ -191,15 +207,17 @@ def native_tokenizer_prompt_metadata(model_path: str | Path) -> dict[str, str]:
     }
 
 
-def validate_sft_prompt_contract(request: Mapping[str, Any]) -> None:
-    """Fail before launch if recipe, model, or implementation drifted."""
+def validate_sft_prompt_contract(request: Mapping[str, Any]) -> str:
+    """Return the validated recipe text, or fail on pre-launch drift."""
 
     expected = request.get("training_prompt_contract")
     if not isinstance(expected, Mapping):
         raise ValueError("SFT request requires training_prompt_contract")
-    actual = resolve_sft_prompt_contract(
+    recipe_path = _required_text(request, "recipe_path", "SFT request")
+    recipe_bytes = Path(recipe_path).resolve().read_bytes()
+    actual = _resolve_sft_prompt_contract(
         project_root=_required_text(request, "project_root", "SFT request"),
-        recipe_path=_required_text(request, "recipe_path", "SFT request"),
+        recipe_bytes=recipe_bytes,
         model_path=_required_text(request, "model", "SFT request"),
         prompt_protocol=_required_mapping(
             request, "prompt_protocol", "SFT request"
@@ -222,6 +240,7 @@ def validate_sft_prompt_contract(request: Mapping[str, Any]) -> None:
     for field in ("train_on_prompt", "mask_history"):
         if request.get(field) is not False:
             raise ValueError(f"SFT request {field} must be explicitly false")
+    return recipe_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _template_definition(
@@ -279,13 +298,6 @@ def _llamafactory_version(path: Path) -> str:
     if match is None:
         raise ValueError("LlamaFactory version identity is unavailable")
     return match.group(1)
-
-
-def _yaml_mapping(path: Path, owner: str) -> dict[str, Any]:
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError(f"{owner} must be a YAML mapping")
-    return value
 
 
 def _required_mapping(

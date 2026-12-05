@@ -905,7 +905,7 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     if source_model_path:
         validation_request = dict(request)
         validation_request["model"] = source_model_path
-    validate_sft_prompt_contract(validation_request)
+    base_config = validate_sft_prompt_contract(validation_request)
     tokenizer_sha256 = _expected_sft_tokenizer(request)
     if (
         source_model_path
@@ -915,10 +915,10 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("SFT staged tokenizer files do not match on the local worker")
     with stage_verified_sft_dataset(request) as training_request:
-        return _run_train_task_with_data(training_request)
+        return _run_train_task_with_data(training_request, base_config)
 
 
-def _run_train_task_with_data(request: dict[str, Any]) -> dict[str, Any]:
+def _run_train_task_with_data(request: dict[str, Any], base_config: str) -> dict[str, Any]:
     project_root = Path(request["project_root"]).resolve()
     project_root = _add_baseline_path(project_root)
 
@@ -946,8 +946,6 @@ def _run_train_task_with_data(request: dict[str, Any]) -> dict[str, Any]:
     effective_batch_size = per_device_batch_size * grad_accum * world_size
     steps_per_epoch = max(1, math.ceil(train_count / effective_batch_size))
 
-    recipe_path = Path(request["recipe_path"]).resolve()
-    base_config = recipe_path.read_text(encoding="utf-8")
     project_root = _add_baseline_path(request.get("project_root", Path.cwd()))
     tracking_settings = request.get("training_telemetry")
     tracking_settings = tracking_settings if isinstance(tracking_settings, dict) else {}

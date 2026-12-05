@@ -35,26 +35,34 @@ def resolve_sft_prompt_contract(
 ) -> dict[str, Any]:
     """Resolve and verify the one prompt shape supported by ADE SFT."""
 
+    recipe_config, recipe_sha256 = _read_sft_recipe(recipe_path)
     return _resolve_sft_prompt_contract(
         project_root=project_root,
-        recipe_bytes=Path(recipe_path).resolve().read_bytes(),
+        recipe_config=recipe_config,
+        recipe_sha256=recipe_sha256,
         model_path=model_path,
         prompt_protocol=prompt_protocol,
     )
 
 
+def _read_sft_recipe(recipe_path: str | Path) -> tuple[dict[str, Any], str]:
+    recipe_bytes = Path(recipe_path).resolve().read_bytes()
+    recipe_config = yaml.safe_load(recipe_bytes.decode("utf-8"))
+    if not isinstance(recipe_config, dict):
+        raise ValueError("SFT recipe must be a YAML mapping")
+    return recipe_config, hashlib.sha256(recipe_bytes).hexdigest()
+
+
 def _resolve_sft_prompt_contract(
     *,
     project_root: str | Path,
-    recipe_bytes: bytes,
+    recipe_config: Mapping[str, Any],
+    recipe_sha256: str,
     model_path: str | Path,
     prompt_protocol: Mapping[str, Any],
 ) -> dict[str, Any]:
     root = Path(project_root).resolve()
     model = Path(model_path).resolve()
-    recipe_config = yaml.safe_load(recipe_bytes.decode("utf-8"))
-    if not isinstance(recipe_config, dict):
-        raise ValueError("SFT recipe must be a YAML mapping")
     if recipe_config.get("stage") != "sft":
         raise ValueError("SFT recipe stage must be sft")
     for key in ("tokenized_path", "max_samples"):
@@ -162,7 +170,7 @@ def _resolve_sft_prompt_contract(
             "name": template_name,
             "implementation_version": _llamafactory_version(version_source),
             "implementation_sha256": _sha256(template_source),
-            "recipe_sha256": hashlib.sha256(recipe_bytes).hexdigest(),
+            "recipe_sha256": recipe_sha256,
             "replace_eos": replace_eos,
             "source_eos_token": source_eos,
             "resolved_eos_token": resolved_eos,
@@ -207,17 +215,18 @@ def native_tokenizer_prompt_metadata(model_path: str | Path) -> dict[str, str]:
     }
 
 
-def validate_sft_prompt_contract(request: Mapping[str, Any]) -> str:
-    """Return the validated recipe text, or fail on pre-launch drift."""
+def validate_sft_prompt_contract(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the parsed recipe that was validated against the compiled contract."""
 
     expected = request.get("training_prompt_contract")
     if not isinstance(expected, Mapping):
         raise ValueError("SFT request requires training_prompt_contract")
     recipe_path = _required_text(request, "recipe_path", "SFT request")
-    recipe_bytes = Path(recipe_path).resolve().read_bytes()
+    recipe_config, recipe_sha256 = _read_sft_recipe(recipe_path)
     actual = _resolve_sft_prompt_contract(
         project_root=_required_text(request, "project_root", "SFT request"),
-        recipe_bytes=recipe_bytes,
+        recipe_config=recipe_config,
+        recipe_sha256=recipe_sha256,
         model_path=_required_text(request, "model", "SFT request"),
         prompt_protocol=_required_mapping(
             request, "prompt_protocol", "SFT request"
@@ -240,7 +249,7 @@ def validate_sft_prompt_contract(request: Mapping[str, Any]) -> str:
     for field in ("train_on_prompt", "mask_history"):
         if request.get(field) is not False:
             raise ValueError(f"SFT request {field} must be explicitly false")
-    return recipe_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return recipe_config
 
 
 def _template_definition(

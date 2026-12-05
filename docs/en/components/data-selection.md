@@ -52,9 +52,11 @@ rows. A recipe `tokenized_path` can load an earlier pack. ADE checks the recipe
 during compilation and before training. The canonical SFT loader uses one
 unpacked sequence per selected example, with `streaming`, `packing`, and
 `neat_packing` disabled. Previously persisted bindings can still omit the digests.
-The launcher generates the backend configuration from the same recipe bytes it
-validated, so changes to the source recipe during staging cannot change the
-launched training configuration.
+The launcher applies the Engine's runtime overrides to the parsed recipe that
+passed validation, then writes a new YAML mapping. Quoted keys, comments and
+layout do not affect those overrides. The contract still identifies the exact
+original recipe bytes, and later edits to the source file cannot change the
+launched configuration.
 
 The selector's returned ID order is the order of the materialized training
 records. New selection results record `ordered_rows_sha256` over each ID paired

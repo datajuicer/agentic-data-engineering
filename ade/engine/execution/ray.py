@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import ray
+import yaml
 from ray._private.state import available_resources_per_node
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -159,43 +160,18 @@ def _add_baseline_path(project_root: str | Path) -> Path:
     return root
 
 
-def _upsert_scalar_config(content: str, key: str, value: Any) -> str:
-    if value is None:
-        rendered = "null"
-    elif isinstance(value, bool):
-        value = "true" if value else "false"
-        rendered = value
-    elif isinstance(value, (dict, list)):
-        rendered = json.dumps(value)
-    elif isinstance(value, str):
-        rendered = json.dumps(value, ensure_ascii=False)
-    else:
-        rendered = value
-    pattern = rf"^{re.escape(key)}:.*$"
-    replacement = f"{key}: {rendered}"
-    if re.search(pattern, content, flags=re.MULTILINE):
-        return re.sub(
-            pattern,
-            lambda _match: replacement,
-            content,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    return f"{content.rstrip()}\n{replacement}\n"
-
-
-def rewrite_training_config(base_config: str, updates: dict[str, Any]) -> str:
-    content = re.sub(r"^resume_from_checkpoint:.*\n?", "", base_config, flags=re.MULTILINE)
+def rewrite_training_config(base_config: dict[str, Any], updates: dict[str, Any]) -> str:
+    config = base_config.copy()
     for key in (
+        "resume_from_checkpoint",
         "eval_dataset",
         "per_device_eval_batch_size",
         "eval_strategy",
         "save_total_limit",
     ):
-        content = re.sub(rf"^\s*{re.escape(key)}:.*\n?", "", content, flags=re.MULTILINE)
-    for key, value in updates.items():
-        content = _upsert_scalar_config(content, key, value)
-    return f"{content.rstrip()}\n"
+        config.pop(key, None)
+    config.update(updates)
+    return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
 def _llamafactory_train_command(config_path: str | Path, project_root: str | Path) -> list[str]:
@@ -918,7 +894,7 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
         return _run_train_task_with_data(training_request, base_config)
 
 
-def _run_train_task_with_data(request: dict[str, Any], base_config: str) -> dict[str, Any]:
+def _run_train_task_with_data(request: dict[str, Any], base_config: dict[str, Any]) -> dict[str, Any]:
     project_root = Path(request["project_root"]).resolve()
     project_root = _add_baseline_path(project_root)
 
@@ -999,9 +975,9 @@ def _run_train_task_with_data(request: dict[str, Any], base_config: str) -> dict
     }
     if request.get("default_system") is not None:
         updates["default_system"] = str(request["default_system"])
-    deepspeed_match = re.search(r"^\s*deepspeed:\s*(\S+)\s*$", base_config, flags=re.MULTILINE)
-    if deepspeed_match:
-        updates["deepspeed"] = _resolve_llamafactory_path(project_root, deepspeed_match.group(1))
+    deepspeed = base_config.get("deepspeed")
+    if isinstance(deepspeed, str):
+        updates["deepspeed"] = _resolve_llamafactory_path(project_root, deepspeed)
     if request.get("use_ray_training"):
         updates["ray_num_workers"] = world_size
         updates["ray_init_kwargs"] = {

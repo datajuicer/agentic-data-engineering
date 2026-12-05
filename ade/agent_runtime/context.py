@@ -26,6 +26,7 @@ from ade.tasks.reward_design.compliance import (
     load_published_baseline_records,
 )
 from ade.tasks.curriculum_learning.fixed_pool import build_fixed_pool_from_task
+from ade.tasks.data_selection.fixed_pool import verify_source_sha256
 
 
 class ContextRepository(Protocol):
@@ -1180,10 +1181,15 @@ def _data_selection_training_context(state: RunState) -> tuple[AgentContextFile,
     source = Path(source_path).resolve()
     if not source.is_file():
         raise ValueError(f"Data Selection fixed training data is unavailable: {source}")
+    content = source.read_bytes()
+    if "fixed_training_data_sha256" in data:
+        verify_source_sha256(
+            hashlib.sha256(content).hexdigest(), data["fixed_training_data_sha256"]
+        )
     return (
         AgentContextFile(
             "task/training-data.jsonl",
-            source.read_bytes(),
+            content,
             f"file://{source}",
         ),
     )

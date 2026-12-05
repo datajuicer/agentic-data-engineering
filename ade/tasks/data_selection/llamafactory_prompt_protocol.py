@@ -12,6 +12,8 @@ from typing import Any, Mapping
 
 import yaml
 
+from ade.tasks.data_selection.fixed_pool import TOKENIZER_FILES_SHA256, local_tokenizer_sha256
+
 
 _SUPPORTED_TEMPLATE = "qwen"
 _EXPECTED_SLOTS = {
@@ -30,15 +32,96 @@ def resolve_sft_prompt_contract(
     recipe_path: str | Path,
     model_path: str | Path,
     prompt_protocol: Mapping[str, Any],
+    train_count: int | None = None,
+    per_device_batch_size: int = 1,
+    world_size: int = 1,
 ) -> dict[str, Any]:
     """Resolve and verify the one prompt shape supported by ADE SFT."""
 
+    recipe_config, recipe_sha256 = _read_sft_recipe(recipe_path)
+    if train_count is not None:
+        validate_sft_batch_layout(
+            recipe_config,
+            train_count=train_count,
+            per_device_batch_size=per_device_batch_size,
+            world_size=world_size,
+        )
+    return _resolve_sft_prompt_contract(
+        project_root=project_root,
+        recipe_config=recipe_config,
+        recipe_sha256=recipe_sha256,
+        model_path=model_path,
+        prompt_protocol=prompt_protocol,
+    )
+
+
+def _read_sft_recipe(recipe_path: str | Path) -> tuple[dict[str, Any], str]:
+    recipe_bytes = Path(recipe_path).resolve().read_bytes()
+    recipe_config = yaml.safe_load(recipe_bytes.decode("utf-8"))
+    if not isinstance(recipe_config, dict):
+        raise ValueError("SFT recipe must be a YAML mapping")
+    return recipe_config, hashlib.sha256(recipe_bytes).hexdigest()
+
+
+def validate_sft_batch_layout(
+    recipe_config: Mapping[str, Any],
+    *,
+    train_count: int,
+    per_device_batch_size: int,
+    world_size: int,
+) -> None:
+    """Preserve one pass over the selected rows and equal steps on all ranks."""
+    if world_size < 1:
+        raise ValueError("train_gpus must be positive")
+    if world_size == 1:
+        return
+    settings = recipe_config.get("accelerator_config")
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, Mapping):
+        raise ValueError("Distributed ADE SFT accelerator_config must be an inline mapping")
+    if settings.get("split_batches") not in (None, False):
+        raise ValueError("Distributed ADE SFT requires split_batches=false to preserve the per-device batch size")
+
+    if train_count % (per_device_batch_size * world_size) == 0:
+        return
+    batches = (train_count + per_device_batch_size - 1) // per_device_batch_size
+    if batches % world_size:
+        raise ValueError(
+            f"Distributed ADE SFT cannot deliver {train_count} rows with batch size "
+            f"{per_device_batch_size} on {world_size} ranks without repeating rows or giving ranks unequal batch counts"
+        )
+    if settings.get("even_batches") is not False or settings.get("dispatch_batches") not in (None, False):
+        raise ValueError(
+            "Distributed ADE SFT with a partial final batch requires even_batches=false "
+            "and dispatch_batches=false to consume the selected rows exactly once"
+        )
+
+
+def _resolve_sft_prompt_contract(
+    *,
+    project_root: str | Path,
+    recipe_config: Mapping[str, Any],
+    recipe_sha256: str,
+    model_path: str | Path,
+    prompt_protocol: Mapping[str, Any],
+) -> dict[str, Any]:
     root = Path(project_root).resolve()
-    recipe = Path(recipe_path).resolve()
     model = Path(model_path).resolve()
-    recipe_config = _yaml_mapping(recipe, "SFT recipe")
     if recipe_config.get("stage") != "sft":
         raise ValueError("SFT recipe stage must be sft")
+    for key in ("tokenized_path", "max_samples"):
+        if recipe_config.get(key) is not None:
+            raise ValueError(f"SFT recipe must omit {key} to consume the bound training pack")
+    if recipe_config.get("val_size", 0) != 0:
+        raise ValueError("SFT recipe val_size must be zero to consume the full training pack")
+    if recipe_config.get("dataloader_drop_last") not in (None, False):
+        raise ValueError("SFT recipe dataloader_drop_last must be disabled to consume the full training pack")
+    for key in ("streaming", "packing", "neat_packing"):
+        if recipe_config.get(key) not in (None, False):
+            raise ValueError(
+                f"SFT recipe {key} must be disabled to preserve the ordered unpacked training pack"
+            )
     template_name = _required_text(recipe_config, "template", "SFT recipe")
     if template_name != _SUPPORTED_TEMPLATE:
         raise ValueError(
@@ -113,7 +196,7 @@ def resolve_sft_prompt_contract(
             "ADE SFT requires the native and LlamaFactory resolved EOS token to agree"
         )
 
-    return {
+    contract = {
         "schema_version": "ade.sft_prompt_contract.v1",
         "system_prompt": copy.deepcopy(dict(system_prompt)),
         "data_protocol": {
@@ -134,7 +217,7 @@ def resolve_sft_prompt_contract(
             "name": template_name,
             "implementation_version": _llamafactory_version(version_source),
             "implementation_sha256": _sha256(template_source),
-            "recipe_sha256": _sha256(recipe),
+            "recipe_sha256": recipe_sha256,
             "replace_eos": replace_eos,
             "source_eos_token": source_eos,
             "resolved_eos_token": resolved_eos,
@@ -148,6 +231,10 @@ def resolve_sft_prompt_contract(
             "assistant_terminator_label": "train",
         },
     }
+    tokenizer_sha256 = local_tokenizer_sha256(model)
+    if tokenizer_sha256 is not None:
+        contract[TOKENIZER_FILES_SHA256] = tokenizer_sha256
+    return contract
 
 
 def native_tokenizer_prompt_metadata(model_path: str | Path) -> dict[str, str]:
@@ -175,20 +262,28 @@ def native_tokenizer_prompt_metadata(model_path: str | Path) -> dict[str, str]:
     }
 
 
-def validate_sft_prompt_contract(request: Mapping[str, Any]) -> None:
-    """Fail before launch if recipe, model, or implementation drifted."""
+def validate_sft_prompt_contract(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the parsed recipe that was validated against the compiled contract."""
 
     expected = request.get("training_prompt_contract")
     if not isinstance(expected, Mapping):
         raise ValueError("SFT request requires training_prompt_contract")
-    actual = resolve_sft_prompt_contract(
+    recipe_path = _required_text(request, "recipe_path", "SFT request")
+    recipe_config, recipe_sha256 = _read_sft_recipe(recipe_path)
+    actual = _resolve_sft_prompt_contract(
         project_root=_required_text(request, "project_root", "SFT request"),
-        recipe_path=_required_text(request, "recipe_path", "SFT request"),
+        recipe_config=recipe_config,
+        recipe_sha256=recipe_sha256,
         model_path=_required_text(request, "model", "SFT request"),
         prompt_protocol=_required_mapping(
             request, "prompt_protocol", "SFT request"
         ),
     )
+    if TOKENIZER_FILES_SHA256 not in expected:
+        # Previously resolved experiments may omit the file fingerprint.
+        actual.pop(TOKENIZER_FILES_SHA256, None)
+    elif actual.get(TOKENIZER_FILES_SHA256) != expected[TOKENIZER_FILES_SHA256]:
+        raise ValueError("SFT tokenizer files changed after experiment compilation")
     if actual != dict(expected):
         raise ValueError(
             "SFT training prompt contract changed after experiment compilation"
@@ -201,6 +296,7 @@ def validate_sft_prompt_contract(request: Mapping[str, Any]) -> None:
     for field in ("train_on_prompt", "mask_history"):
         if request.get(field) is not False:
             raise ValueError(f"SFT request {field} must be explicitly false")
+    return recipe_config
 
 
 def _template_definition(
@@ -258,13 +354,6 @@ def _llamafactory_version(path: Path) -> str:
     if match is None:
         raise ValueError("LlamaFactory version identity is unavailable")
     return match.group(1)
-
-
-def _yaml_mapping(path: Path, owner: str) -> dict[str, Any]:
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError(f"{owner} must be a YAML mapping")
-    return value
 
 
 def _required_mapping(

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from copy import deepcopy
 import json
 
+from ade.tasks.data_selection.jsonl import iter_jsonl_lines
+from ade.tasks.data_selection.ordered_rows import ordered_rows_sha256
 from ade.tasks.data_selection.selection_contract import (
     validate_selection_source,
 )
@@ -62,9 +65,7 @@ async def execute_selection_async(
             raise RuntimeError("Judge enrichment is disabled for this selection artifact")
     training_rows = _jsonl(training_dataset, "training_dataset")
     enriched_inventory = _with_training_examples(inventory, training_rows)
-    selected = await entrypoint(
-        json.loads(json.dumps(enriched_inventory)), select_size, judge_batch
-    )
+    selected = await entrypoint(enriched_inventory, select_size, judge_batch)
     if (
         not isinstance(selected, list)
         or not selected
@@ -74,13 +75,14 @@ async def execute_selection_async(
         raise ValueError("selection.py must return unique non-empty trajectory IDs")
     if len(selected) != select_size:
         raise ValueError("selection.py returned the wrong number of trajectory IDs")
-    return _materialize(inventory, _jsonl(training_dataset, "training_dataset"), selected)
+    return _materialize(inventory, training_rows, selected)
 
 
 def _with_training_examples(
     inventory: list[dict[str, object]],
     training: list[dict[str, object]],
 ) -> list[dict[str, object]]:
+    """Build an isolated selector input from decoded JSON records."""
     by_trajectory: dict[str, dict[str, object]] = {}
     for row in training:
         trajectory_id = _text(row.get("trajectory_id"), "trajectory_id")
@@ -98,8 +100,8 @@ def _with_training_examples(
                 raise ValueError(
                     f"candidate inventory trajectory lacks training example: {trajectory_id}"
                 )
-            examples.append(dict(by_trajectory[trajectory_id]))
-        enriched.append({**group, "training_examples": examples})
+            examples.append(deepcopy(by_trajectory[trajectory_id]))
+        enriched.append({**deepcopy(group), "training_examples": examples})
     return enriched
 
 
@@ -187,6 +189,7 @@ def _materialize(
     selection = {
         "schema_version": "1",
         "selected_ids": selected_ids,
+        "ordered_rows_sha256": ordered_rows_sha256(selected_ids, selected_rows),
         "selection_size": len(selected_ids),
         "selected_groups": canonical_groups,
         "total_tokens": total_tokens,
@@ -241,7 +244,7 @@ def _jsonl(content: bytes, label: str) -> list[dict[str, object]]:
     try:
         values = [
             json.loads(line)
-            for line in content.decode("utf-8").splitlines()
+            for line in iter_jsonl_lines(content)
             if line.strip()
         ]
     except (UnicodeDecodeError, json.JSONDecodeError) as error:

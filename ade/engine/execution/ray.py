@@ -46,6 +46,7 @@ from ade.engine.telemetry.training import (
 )
 from ade.engine.execution.coordinator_resources import validate_coordinator_workload_request
 from ade.tasks.data_selection.fixed_pool import TOKENIZER_FILES_SHA256, local_tokenizer_sha256
+from ade.tasks.data_selection.loader_contract import stage_verified_sft_dataset
 
 
 CHECKPOINT_RE = re.compile(r"^checkpoint-(\d+)$")
@@ -913,6 +914,11 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
         and local_tokenizer_sha256(request["model"]) != tokenizer_sha256
     ):
         raise ValueError("SFT staged tokenizer files do not match on the local worker")
+    with stage_verified_sft_dataset(request) as training_request:
+        return _run_train_task_with_data(training_request)
+
+
+def _run_train_task_with_data(request: dict[str, Any]) -> dict[str, Any]:
     project_root = Path(request["project_root"]).resolve()
     project_root = _add_baseline_path(project_root)
 

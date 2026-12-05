@@ -32,10 +32,20 @@ def resolve_sft_prompt_contract(
     recipe_path: str | Path,
     model_path: str | Path,
     prompt_protocol: Mapping[str, Any],
+    train_count: int | None = None,
+    per_device_batch_size: int = 1,
+    world_size: int = 1,
 ) -> dict[str, Any]:
     """Resolve and verify the one prompt shape supported by ADE SFT."""
 
     recipe_config, recipe_sha256 = _read_sft_recipe(recipe_path)
+    if train_count is not None:
+        validate_sft_batch_layout(
+            recipe_config,
+            train_count=train_count,
+            per_device_batch_size=per_device_batch_size,
+            world_size=world_size,
+        )
     return _resolve_sft_prompt_contract(
         project_root=project_root,
         recipe_config=recipe_config,
@@ -51,6 +61,41 @@ def _read_sft_recipe(recipe_path: str | Path) -> tuple[dict[str, Any], str]:
     if not isinstance(recipe_config, dict):
         raise ValueError("SFT recipe must be a YAML mapping")
     return recipe_config, hashlib.sha256(recipe_bytes).hexdigest()
+
+
+def validate_sft_batch_layout(
+    recipe_config: Mapping[str, Any],
+    *,
+    train_count: int,
+    per_device_batch_size: int,
+    world_size: int,
+) -> None:
+    """Preserve one pass over the selected rows and equal steps on all ranks."""
+    if world_size < 1:
+        raise ValueError("train_gpus must be positive")
+    if world_size == 1:
+        return
+    settings = recipe_config.get("accelerator_config")
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, Mapping):
+        raise ValueError("Distributed ADE SFT accelerator_config must be an inline mapping")
+    if settings.get("split_batches") not in (None, False):
+        raise ValueError("Distributed ADE SFT requires split_batches=false to preserve the per-device batch size")
+
+    if train_count % (per_device_batch_size * world_size) == 0:
+        return
+    batches = (train_count + per_device_batch_size - 1) // per_device_batch_size
+    if batches % world_size:
+        raise ValueError(
+            f"Distributed ADE SFT cannot deliver {train_count} rows with batch size "
+            f"{per_device_batch_size} on {world_size} ranks without repeating rows or giving ranks unequal batch counts"
+        )
+    if settings.get("even_batches") is not False or settings.get("dispatch_batches") not in (None, False):
+        raise ValueError(
+            "Distributed ADE SFT with a partial final batch requires even_batches=false "
+            "and dispatch_batches=false to consume the selected rows exactly once"
+        )
 
 
 def _resolve_sft_prompt_contract(

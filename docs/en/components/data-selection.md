@@ -55,6 +55,17 @@ unpacked sequence per selected example, with `streaming`, `packing`, and
 batch. ADE rejects recipes that enable `dataloader_drop_last` during
 compilation and launch validation. Previously persisted bindings can still omit
 the digests.
+
+For distributed SFT, the configured batch size applies to each worker.
+ADE checks the worker count and selected row count at compilation and launch.
+Use an inline `accelerator_config` mapping if overriding Accelerate defaults.
+`split_batches` must be off so the save and update schedule matches the
+loader. Choose a selection size and per-worker batch size that give each
+rank the same number of batches. A partial batch is supported when every
+rank still gets the same number of batches and the recipe sets
+`even_batches: false` with batch dispatch disabled. This keeps every selected
+row in the epoch exactly once.
+
 The launcher applies the Engine's runtime overrides to the parsed recipe that
 passed validation, then writes a new YAML mapping. Quoted keys, comments and
 layout do not affect those overrides. The contract still identifies the exact

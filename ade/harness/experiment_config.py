@@ -1865,6 +1865,9 @@ class ExperimentConfigCompiler:
             recipe_path=recipe_path,
             model_path=model_path,
             prompt_protocol=prompt_protocol,
+            train_count=selected_rows,
+            per_device_batch_size=per_device_batch,
+            world_size=train_gpus,
         )
         request = {
             "project_root": str(self.project_root),

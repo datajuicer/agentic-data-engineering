@@ -864,7 +864,10 @@ def _stage_model_locally(request: dict[str, Any]) -> tuple[dict[str, Any], dict[
 def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     # The Engine entrypoint restores SIGCHLD on its main thread after Ray init.
     # Checkpoint-aware SFT invokes this function from a training thread.
-    from ade.tasks.data_selection.llamafactory_prompt_protocol import validate_sft_prompt_contract
+    from ade.tasks.data_selection.llamafactory_prompt_protocol import (
+        validate_sft_batch_layout,
+        validate_sft_prompt_contract,
+    )
 
     if request.get("model_staging") and not request.get("model_staged"):
         request, staging_receipt = _stage_model_locally(request)
@@ -890,11 +893,24 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
         and local_tokenizer_sha256(request["model"]) != tokenizer_sha256
     ):
         raise ValueError("SFT staged tokenizer files do not match on the local worker")
+    train_count = request.get("bound_selection_size") if request.get("bound_dataset_sha256") else None
+    if train_count is None:
+        train_count = read_record_count(request["data_file"])
+    validate_sft_batch_layout(
+        base_config,
+        train_count=train_count,
+        per_device_batch_size=int(request["per_device_train_batch_size"]),
+        world_size=int(request.get("train_gpus", 1)),
+    )
     with stage_verified_sft_dataset(request) as training_request:
-        return _run_train_task_with_data(training_request, base_config)
+        return _run_train_task_with_data(training_request, base_config, train_count)
 
 
-def _run_train_task_with_data(request: dict[str, Any], base_config: dict[str, Any]) -> dict[str, Any]:
+def _run_train_task_with_data(
+    request: dict[str, Any],
+    base_config: dict[str, Any],
+    train_count: int,
+) -> dict[str, Any]:
     project_root = Path(request["project_root"]).resolve()
     project_root = _add_baseline_path(project_root)
 
@@ -909,16 +925,11 @@ def _run_train_task_with_data(request: dict[str, Any], base_config: dict[str, An
     log_path = log_dir / f"{safe_log_part(log_prefix)}.log"
     stop_file = Path(request["stop_file"]).resolve()
 
-    train_count = request.get("bound_selection_size") if request.get("bound_dataset_sha256") else None
-    if train_count is None:
-        train_count = read_record_count(request["data_file"])
     per_device_batch_size = int(request["per_device_train_batch_size"])
     grad_accum = int(request["gradient_accumulation_steps"])
     # The Ray launcher uses the lease width and the local launcher narrows
     # device visibility to the requested count. The Engine's mask can differ.
     world_size = int(request.get("train_gpus", 1))
-    if world_size < 1:
-        raise ValueError("train_gpus must be positive")
     effective_batch_size = per_device_batch_size * grad_accum * world_size
     steps_per_epoch = max(1, math.ceil(train_count / effective_batch_size))
 

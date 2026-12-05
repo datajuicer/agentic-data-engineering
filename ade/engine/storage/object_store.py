@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -40,10 +41,17 @@ class FileEngineObjectStore:
         return uri
 
     def put_json(self, uri: str, payload: dict[str, Any] | list[Any]) -> str:
-        return self._put(uri, _json_bytes(payload), json_payload=payload)
+        self._put(uri, _json_bytes(payload), json_payload=payload)
+        return uri
+
+    def put_json_with_digest(self, uri: str, payload: dict[str, Any] | list[Any]) -> str:
+        """Publish immutable JSON and hash the exact bytes accepted by the put."""
+        content = self._put(uri, _json_bytes(payload), json_payload=payload)
+        return hashlib.sha256(content).hexdigest()
 
     def put_bytes(self, uri: str, content: bytes) -> str:
-        return self._put(uri, content)
+        self._put(uri, content)
+        return uri
 
     def _put(
         self,
@@ -51,20 +59,20 @@ class FileEngineObjectStore:
         content: bytes,
         *,
         json_payload: dict[str, Any] | list[Any] | None = None,
-    ) -> str:
+    ) -> bytes:
         target = self._resolve(uri)
         try:
-            matches = _existing_matches(target, content, json_payload)
+            existing = _matching_bytes(target, content, json_payload)
         except FileNotFoundError:
             try:
                 _publish(target, content, overwrite=False)
             except FileExistsError:
-                matches = _existing_matches(target, content, json_payload)
+                existing = _matching_bytes(target, content, json_payload)
             else:
-                return uri
-        if not matches:
+                return content
+        if existing is None:
             raise ValueError(f"Engine object is immutable: {uri}")
-        return uri
+        return existing
 
     def _resolve(self, uri: str) -> Path:
         prefix = "engine://"
@@ -83,11 +91,11 @@ def _json_bytes(payload: dict[str, Any] | list[Any]) -> bytes:
     return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
 
 
-def _existing_matches(
+def _matching_bytes(
     target: Path,
     content: bytes,
     json_payload: dict[str, Any] | list[Any] | None,
-) -> bool:
+) -> bytes | None:
     chunk_size = 1 << 20
     with target.open("rb") as stream:
         if os.fstat(stream.fileno()).st_size == len(content):
@@ -97,11 +105,12 @@ def _existing_matches(
                     break
             else:
                 if not stream.read(1):
-                    return True
+                    return content
         if json_payload is None:
-            return False
+            return None
         stream.seek(0)
-        return json.load(stream) == json_payload
+        existing = stream.read()
+        return existing if json.loads(existing) == json_payload else None
 
 
 def _publish(target: Path, content: bytes, *, overwrite: bool) -> None:

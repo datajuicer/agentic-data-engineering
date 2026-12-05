@@ -38,9 +38,13 @@ count and configured source pin before emitting a selection script.
 
 New Engine bindings include the byte digests of the objects used for training
 handoff. The Engine verifies the compiled selector, inventory and training pool
-before running bootstrap selection. For a finalized selection, it verifies the
-selected examples, dataset descriptor and selection result before localizing the
-training inputs. The Engine also checks that `dataset_info.json` resolves the
+before running bootstrap selection. Bootstrap publication records the exact
+bytes accepted by the object store, including an existing equivalent JSON file
+reused on retry. Both finalization paths verify the selected examples, dataset
+descriptor and selection result before localizing the training inputs. At
+launch, training uses a verified copy of the selected data and descriptor in
+the shared runtime directory for the duration of the attempt.
+The Engine also checks that `dataset_info.json` resolves the
 single requested dataset name to the bound local data file, with the ADE
 ShareGPT fields and the full training split in selection order. Dataset
 `num_samples`, recipe `max_samples`, and nonzero `val_size` would change these

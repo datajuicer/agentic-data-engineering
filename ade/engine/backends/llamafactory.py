@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import time
@@ -10,11 +11,18 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from ade.core.engine import TrainSFTCommand
 from ade.core.ranking import score_pair_improves
-from ade.engine.execution.ray import checkpoint_ready, list_checkpoints, run_train_task
+from ade.engine.execution.ray import (
+    checkpoint_ready,
+    checkpoint_step,
+    list_checkpoints,
+    require_sft_checkpoint_weights,
+    run_train_task,
+)
 from ade.engine.requests import SFTInput
 
 
@@ -40,7 +48,8 @@ class LlamaFactorySFTBackend:
             request["fork_lineage"] = dict(config.raw["fork_lineage"])
         result = run_train_task(request)
         checkpoints = _normalize_remaining_checkpoints(
-            Path(request["checkpoint_output_dir"])
+            Path(request["checkpoint_output_dir"]),
+            steps_per_epoch=int(result["steps_per_epoch"]),
         )
         model_path = checkpoints[-1] if checkpoints else Path(request["checkpoint_output_dir"])
         if result.get("status") != "completed" or not model_path.is_dir():
@@ -78,6 +87,11 @@ class LlamaFactorySFTBackend:
         if isinstance(config.raw.get("fork_lineage"), dict):
             request["fork_lineage"] = dict(config.raw["fork_lineage"])
         checkpoint_root = Path(request["checkpoint_output_dir"])
+        num_epochs = int(request["num_train_epochs"])
+        max_steps = int(request["max_steps"])
+        if num_epochs < 1 or max_steps < num_epochs or max_steps % num_epochs:
+            raise ValueError("SFT online checkpoints require a complete-epoch step budget")
+        steps_per_epoch = max_steps // num_epochs
         stable_seconds = float(request.get("checkpoint_ready_stable_seconds", 8))
         evaluated: set[str] = set()
         online: list[dict[str, Any]] = []
@@ -87,23 +101,30 @@ class LlamaFactorySFTBackend:
         stop_file = Path(request.get("stop_file") or checkpoint_root / "STOP")
         stop_file.unlink(missing_ok=True)
         evaluations = []
+        checkpoint_lock = Lock()
         with (
             ThreadPoolExecutor(max_workers=1) as training_pool,
             ThreadPoolExecutor(max_workers=2) as online_pool,
         ):
-            training_future = training_pool.submit(run_train_task, request)
+            training_future = training_pool.submit(
+                run_train_task, request, checkpoint_lock=checkpoint_lock
+            )
             while not training_future.done():
                 if not stop_file.exists():
-                    self._evaluate_ready_checkpoints(
-                        checkpoint_root,
-                        stable_seconds=stable_seconds,
-                        evaluated=evaluated,
-                        evaluations=evaluations,
-                        submit_evaluation=lambda epoch, checkpoint: online_pool.submit(
-                            evaluate_checkpoint, epoch, checkpoint
-                        ),
-                        require_stable=True,
-                    )
+                    # Normalization renames the raw checkpoint and consumes its
+                    # native state. Keep it serialized with terminal materialization.
+                    with checkpoint_lock:
+                        self._evaluate_ready_checkpoints(
+                            checkpoint_root,
+                            steps_per_epoch=steps_per_epoch,
+                            stable_seconds=stable_seconds,
+                            evaluated=evaluated,
+                            evaluations=evaluations,
+                            submit_evaluation=lambda epoch, checkpoint: online_pool.submit(
+                                evaluate_checkpoint, epoch, checkpoint
+                            ),
+                            require_stable=True,
+                        )
                 self._collect_evaluations(
                     evaluations,
                     online=online,
@@ -116,6 +137,7 @@ class LlamaFactorySFTBackend:
             if not stop_file.exists():
                 self._evaluate_ready_checkpoints(
                     checkpoint_root,
+                    steps_per_epoch=steps_per_epoch,
                     stable_seconds=stable_seconds,
                     evaluated=evaluated,
                     evaluations=evaluations,
@@ -160,6 +182,7 @@ class LlamaFactorySFTBackend:
     def _evaluate_ready_checkpoints(
         checkpoint_root: Path,
         *,
+        steps_per_epoch: int,
         stable_seconds: float,
         evaluated: set[str],
         evaluations: list[tuple[int, str, Any]],
@@ -175,7 +198,9 @@ class LlamaFactorySFTBackend:
                 stable_seconds=stable_seconds,
             ):
                 continue
-            normalized, epoch, _train_step = _normalize_sft_checkpoint(checkpoint)
+            normalized, epoch, _train_step = _normalize_sft_checkpoint(
+                checkpoint, steps_per_epoch=steps_per_epoch
+            )
             key = str(normalized.resolve())
             evaluations.append((epoch, key, submit_evaluation(epoch, key)))
             evaluated.update((source_key, key))
@@ -297,7 +322,10 @@ _NON_MODEL_CHECKPOINT_NAMES = {
 }
 
 
-def _normalize_sft_checkpoint(checkpoint: Path) -> tuple[Path, int, int]:
+def _normalize_sft_checkpoint(
+    checkpoint: Path, *, steps_per_epoch: int | None = None
+) -> tuple[Path, int, int]:
+    named_step = checkpoint_step(checkpoint)
     state_path = checkpoint / "trainer_state.json"
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -312,18 +340,32 @@ def _normalize_sft_checkpoint(checkpoint: Path) -> tuple[Path, int, int]:
             if candidates:
                 raw_train_step = max(candidates)
         if raw_train_step is None:
-            match = re.fullmatch(r"checkpoint-(\d+)", checkpoint.name)
-            raw_train_step = int(match.group(1)) if match else None
-        if raw_train_step is None:
-            raise KeyError("global_step")
-        train_step = int(raw_train_step)
-    except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise ValueError(f"SFT checkpoint lacks a valid trainer epoch: {checkpoint}") from exc
+            raw_train_step = named_step
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"SFT checkpoint lacks a valid trainer position: {checkpoint}") from exc
+    if not math.isfinite(raw_epoch):
+        raise ValueError(f"SFT checkpoint lacks a finite trainer epoch: {checkpoint}")
     epoch = int(round(raw_epoch))
     if epoch < 1 or abs(raw_epoch - epoch) > 1.0e-6:
         raise ValueError(
             f"SFT artifact checkpoint must end on a complete epoch: {checkpoint}"
         )
+    if type(raw_train_step) is not int or raw_train_step < 1:
+        raise ValueError(f"SFT checkpoint lacks a valid training step: {checkpoint}")
+    train_step = raw_train_step
+    if named_step is not None and train_step != named_step:
+        raise ValueError(
+            f"SFT checkpoint records step {train_step}, expected directory step {named_step}: {checkpoint}"
+        )
+    if steps_per_epoch is not None and train_step != epoch * steps_per_epoch:
+        raise ValueError(
+            f"SFT checkpoint records step {train_step}, expected step {epoch * steps_per_epoch} "
+            f"at epoch {epoch}: {checkpoint}"
+        )
+    target = checkpoint.parent / f"epoch-{epoch:03d}"
+    if checkpoint != target and target.exists():
+        raise FileExistsError(f"SFT epoch checkpoint already exists: {target}")
+    require_sft_checkpoint_weights(checkpoint)
     for path in checkpoint.iterdir():
         if path.is_dir() and re.fullmatch(r"global_step\d+", path.name):
             shutil.rmtree(path)
@@ -334,10 +376,7 @@ def _normalize_sft_checkpoint(checkpoint: Path) -> tuple[Path, int, int]:
         ):
             if path.is_file():
                 path.unlink()
-    target = checkpoint.parent / f"epoch-{epoch:03d}"
     if checkpoint != target:
-        if target.exists():
-            raise FileExistsError(f"SFT epoch checkpoint already exists: {target}")
         checkpoint.rename(target)
     (target / "checkpoint_position.json").write_text(
         json.dumps({"epoch": epoch, "train_step": train_step}) + "\n",
@@ -346,9 +385,9 @@ def _normalize_sft_checkpoint(checkpoint: Path) -> tuple[Path, int, int]:
     return target, epoch, train_step
 
 
-def _normalize_remaining_checkpoints(root: Path) -> list[Path]:
+def _normalize_remaining_checkpoints(root: Path, *, steps_per_epoch: int) -> list[Path]:
     for checkpoint in list_checkpoints(root):
-        _normalize_sft_checkpoint(checkpoint)
+        _normalize_sft_checkpoint(checkpoint, steps_per_epoch=steps_per_epoch)
     return _list_sft_checkpoints(root)
 
 

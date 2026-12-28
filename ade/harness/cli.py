@@ -16,6 +16,17 @@ def _parser() -> argparse.ArgumentParser:
     from ade.harness.cluster import add_cluster_parser
 
     add_cluster_parser(commands)
+    selection = commands.add_parser("selection", help="Inspect Data Selection Trials")
+    actions = selection.add_subparsers(dest="selection_action", required=True)
+    compare = actions.add_parser("compare", help="Compare two admitted selections within a Run")
+    compare.add_argument("--run-id", required=True)
+    compare.add_argument("--trial-a", required=True, metavar="COORD/PLAN/TRIAL")
+    compare.add_argument("--trial-b", required=True, metavar="COORD/PLAN/TRIAL")
+    compare.add_argument(
+        "--frequency-trial", action="append", default=[], metavar="COORD/PLAN/TRIAL",
+        help="Include an additional Trial in frequency counts only (repeatable)",
+    )
+    compare.add_argument("--metadata", type=Path, help="Optional trajectory annotations in JSONL")
     create = commands.add_parser("create")
     create.add_argument("config", type=Path)
     create.add_argument("--run-id")
@@ -223,7 +234,21 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "selection":
+        from ade.harness.selection_compare import compare_selections
+
+        try:
+            result = compare_selections(
+                args.runs_root, args.run_id, args.trial_a, args.trial_b,
+                frequency_trials=args.frequency_trial, metadata=args.metadata,
+            )
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
     from ade.harness.environment import load_project_environment
 
     load_project_environment(args.project_root)

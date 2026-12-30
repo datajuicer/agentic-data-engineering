@@ -15,10 +15,12 @@ import tempfile
 import time
 import traceback
 import uuid
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
 import ray
+import yaml
 from ray._private.state import available_resources_per_node
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -26,6 +28,10 @@ from ray.util.scheduling_strategies import (
 )
 
 from ade.core.engine import EngineAttemptError
+from ade.engine.execution.sft_checkpoint import (
+    _materialize_final_sft_checkpoint,
+    require_sft_checkpoint_weights,
+)
 from ade.engine.eval.metrics import merge_data_parallel_details, resolve_primary_metric, selected_score, summarize_details
 from ade.engine.eval.logs import build_eval_log_payload
 from ade.engine.eval.profiles import aggregate_validation_metrics
@@ -45,6 +51,8 @@ from ade.engine.telemetry.training import (
     export_exact_wandb_telemetry,
 )
 from ade.engine.execution.coordinator_resources import validate_coordinator_workload_request
+from ade.tasks.data_selection.fixed_pool import TOKENIZER_FILES_SHA256, local_tokenizer_sha256
+from ade.tasks.data_selection.loader_contract import stage_verified_sft_dataset
 
 
 CHECKPOINT_RE = re.compile(r"^checkpoint-(\d+)$")
@@ -131,18 +139,10 @@ def checkpoint_ready(path: str | Path, stable_seconds: float = 8.0) -> bool:
         return False
     if checkpoint_step(path) is not None and not (path / "trainer_state.json").exists():
         return False
-    required_any = [
-        "adapter_model.safetensors",
-        "adapter_model.bin",
-        "model.safetensors",
-        "pytorch_model.bin",
-    ]
-    if not any((path / name).exists() for name in required_any):
-        if not list(path.glob("*.safetensors")) and not list(path.glob("pytorch_model*.bin")):
-            return False
     try:
+        require_sft_checkpoint_weights(path)
         newest = max(p.stat().st_mtime for p in path.rglob("*") if p.is_file())
-    except ValueError:
+    except (OSError, ValueError):
         return False
     return time.time() - newest >= stable_seconds
 
@@ -157,43 +157,18 @@ def _add_baseline_path(project_root: str | Path) -> Path:
     return root
 
 
-def _upsert_scalar_config(content: str, key: str, value: Any) -> str:
-    if value is None:
-        rendered = "null"
-    elif isinstance(value, bool):
-        value = "true" if value else "false"
-        rendered = value
-    elif isinstance(value, (dict, list)):
-        rendered = json.dumps(value)
-    elif isinstance(value, str):
-        rendered = json.dumps(value, ensure_ascii=False)
-    else:
-        rendered = value
-    pattern = rf"^{re.escape(key)}:.*$"
-    replacement = f"{key}: {rendered}"
-    if re.search(pattern, content, flags=re.MULTILINE):
-        return re.sub(
-            pattern,
-            lambda _match: replacement,
-            content,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    return f"{content.rstrip()}\n{replacement}\n"
-
-
-def rewrite_training_config(base_config: str, updates: dict[str, Any]) -> str:
-    content = re.sub(r"^resume_from_checkpoint:.*\n?", "", base_config, flags=re.MULTILINE)
+def rewrite_training_config(base_config: dict[str, Any], updates: dict[str, Any]) -> str:
+    config = base_config.copy()
     for key in (
+        "resume_from_checkpoint",
         "eval_dataset",
         "per_device_eval_batch_size",
         "eval_strategy",
         "save_total_limit",
     ):
-        content = re.sub(rf"^\s*{re.escape(key)}:.*\n?", "", content, flags=re.MULTILINE)
-    for key, value in updates.items():
-        content = _upsert_scalar_config(content, key, value)
-    return f"{content.rstrip()}\n"
+        config.pop(key, None)
+    config.update(updates)
+    return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
 def _llamafactory_train_command(config_path: str | Path, project_root: str | Path) -> list[str]:
@@ -426,7 +401,7 @@ def model_stage_task(stage_request: dict[str, Any]) -> dict[str, Any]:
     from ade.engine.checkpoints.cache import stage_checkpoint_if_enabled
 
     staged = stage_checkpoint_if_enabled(stage_request)
-    return {
+    receipt = {
         "node_id": str(ray.get_runtime_context().get_node_id()),
         "node_ip": ray.util.get_node_ip_address(),
         "hostname": socket.gethostname(),
@@ -435,6 +410,9 @@ def model_stage_task(stage_request: dict[str, Any]) -> dict[str, Any]:
         "cache_hit": bool(staged.get("checkpoint_staging_cache_hit")),
         "elapsed_seconds": float(staged.get("checkpoint_staging_elapsed_seconds") or 0.0),
     }
+    if stage_request.get(TOKENIZER_FILES_SHA256) is not None:
+        receipt[TOKENIZER_FILES_SHA256] = local_tokenizer_sha256(staged["checkpoint_path"])
+    return receipt
 
 
 @ray.remote(num_cpus=0)
@@ -484,6 +462,7 @@ def stage_model_on_gpu_nodes(
         raise RuntimeError("artifact cache cleanup found no alive Ray GPU nodes")
     if not nodes:
         raise RuntimeError("model staging found no alive Ray GPU nodes")
+    tokenizer_sha256 = _expected_sft_tokenizer(request) if model_field == "model" else None
     stage_request = {
         "checkpoint_path": model_path,
         "checkpoint_staging": True,
@@ -496,6 +475,7 @@ def stage_model_on_gpu_nodes(
         or request.get("run_id")
         or request.get("agent_task_id"),
         "staging_consumer_id": request.get("staging_consumer_id"),
+        TOKENIZER_FILES_SHA256: tokenizer_sha256,
     }
     refs = [
         model_stage_task.options(
@@ -507,6 +487,10 @@ def stage_model_on_gpu_nodes(
         for node in nodes
     ]
     staged_nodes = sorted(ray.get(refs), key=lambda item: str(item["node_ip"]))
+    if tokenizer_sha256 is not None:
+        for node in staged_nodes:
+            if node.get(TOKENIZER_FILES_SHA256) != tokenizer_sha256:
+                raise ValueError(f"SFT staged tokenizer files do not match on Ray node {node['node_id']}")
     targets = {str(item["target"]) for item in staged_nodes}
     if len(targets) != 1:
         raise RuntimeError(f"model staging produced inconsistent node-local paths: {targets}")
@@ -521,6 +505,11 @@ def stage_model_on_gpu_nodes(
         "target": staged[model_field],
         "nodes": staged_nodes,
     }
+
+
+def _expected_sft_tokenizer(request: dict[str, Any]) -> str | None:
+    contract = request.get("training_prompt_contract")
+    return contract.get(TOKENIZER_FILES_SHA256) if isinstance(contract, dict) else None
 
 
 def placement_group_node_ids(placement_group_handle) -> tuple[str, ...]:
@@ -738,70 +727,6 @@ def cleanup_output_root(output_dir: str | Path) -> list[str]:
     return removed
 
 
-def _materialize_final_sft_checkpoint(
-    output_dir: str | Path,
-    *,
-    final_step: int,
-    final_epoch: int,
-) -> Path:
-    root = Path(output_dir)
-    normalized_epoch = root / f"epoch-{final_epoch:03d}"
-    if normalized_epoch.is_dir():
-        return normalized_epoch
-    target = root / f"checkpoint-{final_step}"
-    if target.is_dir():
-        return target
-    model_names = {
-        "adapter_config.json",
-        "adapter_model.bin",
-        "adapter_model.safetensors",
-        "added_tokens.json",
-        "chat_template.jinja",
-        "config.json",
-        "generation_config.json",
-        "merges.txt",
-        "model.safetensors",
-        "model.safetensors.index.json",
-        "pytorch_model.bin",
-        "pytorch_model.bin.index.json",
-        "special_tokens_map.json",
-        "tokenizer.json",
-        "tokenizer.model",
-        "tokenizer_config.json",
-        "vocab.json",
-    }
-    candidates = [
-        path
-        for path in root.iterdir()
-        if path.is_file()
-        and (
-            path.name in model_names
-            or re.fullmatch(
-                r"(?:model|pytorch_model)-\d+-of-\d+\.(?:safetensors|bin)",
-                path.name,
-            )
-        )
-    ]
-    if not any(
-        path.name in {"adapter_model.bin", "adapter_model.safetensors", "model.safetensors", "pytorch_model.bin"}
-        or re.fullmatch(
-            r"(?:model|pytorch_model)-\d+-of-\d+\.(?:safetensors|bin)",
-            path.name,
-        )
-        for path in candidates
-    ):
-        raise RuntimeError(f"SFT final model weights are missing from {root}")
-    target.mkdir(parents=False)
-    for path in candidates:
-        path.replace(target / path.name)
-    state_path = root / "trainer_state.json"
-    if state_path.is_file():
-        state_path.replace(target / state_path.name)
-    else:
-        write_json(target / "trainer_state.json", {"epoch": final_epoch})
-    return target
-
-
 def build_training_subprocess_env(
     request: dict[str, Any],
     base: dict[str, str] | None = None,
@@ -869,10 +794,15 @@ def _stage_model_locally(request: dict[str, Any]) -> tuple[dict[str, Any], dict[
     }
 
 
-def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
+def _run_train_task(
+    request: dict[str, Any], *, checkpoint_lock: AbstractContextManager[object] | None = None
+) -> dict[str, Any]:
     # The Engine entrypoint restores SIGCHLD on its main thread after Ray init.
     # Checkpoint-aware SFT invokes this function from a training thread.
-    from ade.tasks.data_selection.llamafactory_prompt_protocol import validate_sft_prompt_contract
+    from ade.tasks.data_selection.llamafactory_prompt_protocol import (
+        validate_sft_batch_layout,
+        validate_sft_prompt_contract,
+    )
 
     if request.get("model_staging") and not request.get("model_staged"):
         request, staging_receipt = _stage_model_locally(request)
@@ -883,12 +813,56 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     # The staged model path is node-local.  Prompt validation runs in the
     # Engine process before LlamaFactory starts, so validate against the
     # shared source path while retaining the staged path for training workers.
+    # Cluster staging checks each node's copy before returning to this process.
     validation_request = request
     source_model_path = request.get("source_model_path")
     if source_model_path:
         validation_request = dict(request)
         validation_request["model"] = source_model_path
-    validate_sft_prompt_contract(validation_request)
+    base_config = validate_sft_prompt_contract(validation_request)
+    tokenizer_sha256 = _expected_sft_tokenizer(request)
+    if (
+        source_model_path
+        and tokenizer_sha256 is not None
+        and not request.get("gpu_lease_placement_group_id")
+        and local_tokenizer_sha256(request["model"]) != tokenizer_sha256
+    ):
+        raise ValueError("SFT staged tokenizer files do not match on the local worker")
+    train_count = request.get("bound_selection_size") if request.get("bound_dataset_sha256") else None
+    if train_count is None:
+        train_count = read_record_count(request["data_file"])
+    per_device_batch_size = int(request["per_device_train_batch_size"])
+    grad_accum = int(request["gradient_accumulation_steps"])
+    # Use the launch lease width rather than the Engine's visible device count.
+    world_size = int(request.get("train_gpus", 1))
+    validate_sft_batch_layout(
+        base_config,
+        train_count=train_count,
+        per_device_batch_size=per_device_batch_size,
+        world_size=world_size,
+    )
+    effective_batch_size = per_device_batch_size * grad_accum * world_size
+    steps_per_epoch = max(1, math.ceil(train_count / effective_batch_size))
+    expected_max_steps = steps_per_epoch * int(request["num_train_epochs"])
+    if int(request["max_steps"]) != expected_max_steps:
+        raise ValueError(
+            f"SFT max_steps must equal the complete-epoch boundary ({expected_max_steps}) "
+            f"for the bound training pack; got {request['max_steps']}"
+        )
+    with stage_verified_sft_dataset(request) as training_request:
+        return _run_train_task_with_data(
+            training_request, base_config, train_count, steps_per_epoch, checkpoint_lock=checkpoint_lock
+        )
+
+
+def _run_train_task_with_data(
+    request: dict[str, Any],
+    base_config: dict[str, Any],
+    train_count: int,
+    steps_per_epoch: int,
+    *,
+    checkpoint_lock: AbstractContextManager[object] | None = None,
+) -> dict[str, Any]:
     project_root = Path(request["project_root"]).resolve()
     project_root = _add_baseline_path(project_root)
 
@@ -903,17 +877,11 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     log_path = log_dir / f"{safe_log_part(log_prefix)}.log"
     stop_file = Path(request["stop_file"]).resolve()
 
-    data_file = Path(request["data_file"]).resolve()
-    train_count = read_record_count(data_file)
     per_device_batch_size = int(request["per_device_train_batch_size"])
     grad_accum = int(request["gradient_accumulation_steps"])
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    world_size = len([part for part in visible.split(",") if part.strip()]) or int(request.get("train_gpus", 8))
+    world_size = int(request.get("train_gpus", 1))
     effective_batch_size = per_device_batch_size * grad_accum * world_size
-    steps_per_epoch = max(1, math.ceil(train_count / effective_batch_size))
 
-    recipe_path = Path(request["recipe_path"]).resolve()
-    base_config = recipe_path.read_text(encoding="utf-8")
     project_root = _add_baseline_path(request.get("project_root", Path.cwd()))
     tracking_settings = request.get("training_telemetry")
     tracking_settings = tracking_settings if isinstance(tracking_settings, dict) else {}
@@ -967,19 +935,17 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
     }
     if request.get("default_system") is not None:
         updates["default_system"] = str(request["default_system"])
-    deepspeed_match = re.search(r"^\s*deepspeed:\s*(\S+)\s*$", base_config, flags=re.MULTILINE)
-    if deepspeed_match:
-        updates["deepspeed"] = _resolve_llamafactory_path(project_root, deepspeed_match.group(1))
+    deepspeed = base_config.get("deepspeed")
+    if isinstance(deepspeed, str):
+        updates["deepspeed"] = _resolve_llamafactory_path(project_root, deepspeed)
     if request.get("use_ray_training"):
-        updates["ray_num_workers"] = int(request.get("train_gpus", 1))
+        updates["ray_num_workers"] = world_size
         updates["ray_init_kwargs"] = {
             "address": "auto",
             "ignore_reinit_error": True,
             "namespace": request.get("ray_namespace"),
         }
         updates["master_addr"] = ray.util.get_node_ip_address()
-    if request.get("add_special_tokens") is not None:
-        updates["add_special_tokens"] = request["add_special_tokens"]
     if request.get("resize_vocab") is not None:
         updates["resize_vocab"] = request["resize_vocab"]
     config_text = rewrite_training_config(base_config, updates)
@@ -1076,13 +1042,14 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
         if exit_code != 0 and not stopped:
             raise RuntimeError(f"training failed with exit code {exit_code}; see {log_path}")
         final_checkpoint = None
-        if not stopped:
-            final_checkpoint = _materialize_final_sft_checkpoint(
-                output_dir,
-                final_step=steps_per_epoch * int(request["num_train_epochs"]),
-                final_epoch=int(request["num_train_epochs"]),
-            )
-        removed_root_files = cleanup_output_root(output_dir)
+        with checkpoint_lock if checkpoint_lock is not None else nullcontext():
+            if not stopped:
+                final_checkpoint = _materialize_final_sft_checkpoint(
+                    output_dir,
+                    final_step=total_training_steps,
+                    final_epoch=int(request["num_train_epochs"]),
+                )
+            removed_root_files = cleanup_output_root(output_dir)
         return {
             "status": "stopped" if stopped else "completed",
             "task_id": task_id,
@@ -1112,7 +1079,9 @@ def _run_train_task(request: dict[str, Any]) -> dict[str, Any]:
             pass
 
 
-def run_train_task(request: dict[str, Any]) -> dict[str, Any]:
+def run_train_task(
+    request: dict[str, Any], *, checkpoint_lock: AbstractContextManager[object] | None = None
+) -> dict[str, Any]:
     request = dict(request)
     request["staging_consumer_id"] = str(
         request.get("staging_consumer_id") or request.get("task_id") or ""
@@ -1131,7 +1100,7 @@ def run_train_task(request: dict[str, Any]) -> dict[str, Any]:
                     Path(request["run_dir"]) / "receipts" / "model-staging.json",
                     staging_receipt,
                 )
-            return _run_train_task(request)
+            return _run_train_task(request, checkpoint_lock=checkpoint_lock)
         finally:
             if staged:
                 from ade.engine.checkpoints.cache import release_staging_for_consumer
@@ -1167,7 +1136,7 @@ def run_train_task(request: dict[str, Any]) -> dict[str, Any]:
                 Path(request["run_dir"]) / "receipts" / "model-staging.json",
                 staging_receipt,
             )
-        return _run_train_task(request)
+        return _run_train_task(request, checkpoint_lock=checkpoint_lock)
     finally:
         try:
             if staged_node_ids:

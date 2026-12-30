@@ -14,7 +14,9 @@ from typing import Any
 
 from ade.core.run import PortfolioState
 from ade.engine.execution.coordinator_resources import resolved_resource_policy
+from ade.tasks.data_selection.fixed_pool import CANONICAL_SFT_CUTOFF_LEN, normalize_source_sha256
 from ade.tasks.data_selection.llamafactory_prompt_protocol import (
+    canonical_sft_special_tokens,
     native_tokenizer_prompt_metadata,
     resolve_sft_prompt_contract,
 )
@@ -881,22 +883,14 @@ class ExperimentConfigCompiler:
         )
         resolved["prompt_protocol"] = prompt_protocol
         data = self._mapping(resolved.get("data"), "task data")
-        allowed_data_fields = (
-            {
-                "fixed_training_data",
-                "pool_size",
-                "dataset_name",
-                "validation",
-                "test",
-            }
-            if task_type == "data_selection"
-            else {"name", "train", "validation", "test"}
-        )
         required_data_fields = (
-            allowed_data_fields
+            {"fixed_training_data", "pool_size", "dataset_name", "validation", "test"}
             if task_type == "data_selection"
             else {"name", "train", "validation", "test"}
         )
+        allowed_data_fields = required_data_fields
+        if task_type == "data_selection":
+            allowed_data_fields = required_data_fields | {"fixed_training_data_sha256"}
         self._strict_fields(data, allowed_data_fields, required_data_fields, "task.data")
         fields = (
             ("fixed_training_data",)
@@ -909,6 +903,10 @@ class ExperimentConfigCompiler:
                 f"task.data.{field}",
             )
         if task_type == "data_selection":
+            if "fixed_training_data_sha256" in data:
+                data["fixed_training_data_sha256"] = normalize_source_sha256(
+                    data["fixed_training_data_sha256"]
+                )
             pool_size = self._positive_int(data, "pool_size", "task.data")
             if pool_size < 1:
                 raise ValueError("task.data.pool_size must be positive")
@@ -1436,8 +1434,8 @@ class ExperimentConfigCompiler:
             "eval",
         )
         if task_type == "data_selection":
-            if self._positive_int(train, "cutoff_len", "train") != 16_384:
-                raise ValueError("canonical SFT cutoff_len must be 16384")
+            if self._positive_int(train, "cutoff_len", "train") != CANONICAL_SFT_CUTOFF_LEN:
+                raise ValueError(f"canonical SFT cutoff_len must be {CANONICAL_SFT_CUTOFF_LEN}")
             if max_model_len != 32_768:
                 raise ValueError("canonical SFT eval max_model_len must be 32768")
             return
@@ -1800,6 +1798,7 @@ class ExperimentConfigCompiler:
             raise ValueError(
                 "SFT output_model_protocol requires reasoning_parser=qwen3"
             )
+        canonical_sft_special_tokens(train.get("add_special_tokens"))
         if evaluation.get("thinking_budget") != 8192:
             raise ValueError("SFT evaluation requires thinking_budget=8192")
         num_train_epochs = self._positive_int(
@@ -1868,6 +1867,9 @@ class ExperimentConfigCompiler:
             recipe_path=recipe_path,
             model_path=model_path,
             prompt_protocol=prompt_protocol,
+            train_count=selected_rows,
+            per_device_batch_size=per_device_batch,
+            world_size=train_gpus,
         )
         request = {
             "project_root": str(self.project_root),

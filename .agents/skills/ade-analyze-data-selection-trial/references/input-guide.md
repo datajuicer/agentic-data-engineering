@@ -25,6 +25,19 @@ as the repair basis; it is not new accepted evidence. Modify only the paths
 listed by `retry.json#feedback_paths`. Harness-internal Review history is not an
 Agent input and must not appear under `input/`.
 
+For a declared candidate pool, look up the exact `candidate_record_id` values
+from the evidence catalog before citing examples. The lookup returns complete
+records in request order and verifies each retrieved record against the
+published index. Older packages without an index use a verified scan.
+
+```bash
+python -m ade.tasks.data_selection.candidate_lookup --experiment input/experiment \
+  --record-id <candidate-record-id>
+```
+
+Repeat `--record-id` to fetch multiple candidates in the same call. Use the
+returned rows as supporting evidence within the declared candidate artifact.
+
 The guide and catalog are generated from this Trial. Their counts and field
 bindings supersede assumptions from prior Runs or Skill examples.
 

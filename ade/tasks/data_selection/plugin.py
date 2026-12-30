@@ -32,16 +32,17 @@ def _prior_judge_evidence(context: ArtifactAcceptanceContext) -> dict[str, dict[
     if not path.is_file():
         return {}
     evidence: dict[str, dict[str, object]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        if not isinstance(row, dict) or not isinstance(row.get("request"), dict):
-            raise ValueError("prior Data Selection Judge evidence is invalid")
-        key = json.dumps(row["request"], ensure_ascii=False, sort_keys=True)
-        if key in evidence or not isinstance(row.get("evidence"), dict):
-            raise ValueError("prior Data Selection Judge evidence is ambiguous")
-        evidence[key] = row
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("request"), dict):
+                raise ValueError("prior Data Selection Judge evidence is invalid")
+            key = json.dumps(row["request"], ensure_ascii=False, sort_keys=True)
+            if key in evidence or not isinstance(row.get("evidence"), dict):
+                raise ValueError("prior Data Selection Judge evidence is ambiguous")
+            evidence[key] = row
     return evidence
 
 

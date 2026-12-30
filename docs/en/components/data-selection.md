@@ -6,6 +6,15 @@
 
 The task fixes the training source, tokenizer/model, prompt protocol, pool size and requested selection size. `fixed_pool.py` builds the candidate inventory and training records from the configured OpenThoughts JSONL; it verifies the declared source-row count and applies the native prompt/token-length contract. The Builder changes `selection.py` and explains it in `design.md`; changing the model, evaluation split or training recipe is outside this proposal surface.
 
+Set optional `task.data.fixed_training_data_sha256` to the SHA-256 of the source
+JSONL bytes (for example, from `sha256sum /path/to/pool.jsonl`) to use the same
+pool across runs. The Builder input package, pool materializer, and final
+training binding check the expected source version when a pin is set. The measured digest is recorded in
+`candidate_pool.stats` in the realization report and is carried into the Engine
+training binding. Existing configs can omit the pin. A changed source at the same
+path then rebuilds the cache on the next materialization; pin the digest for
+comparisons that require a stable pool across materializations.
+
 The required entry point is:
 
 ```text

@@ -724,8 +724,9 @@ def write_sft_selection_audit(
         if not pool_path.is_file():
             raise FileNotFoundError(f"SFT candidate pool does not exist: {pool_path}")
         candidate_path = root / "candidate_pool.jsonl"
+        index_path = root / "candidate_pool.index.json"
         candidate_count = _write_sft_candidate_pool_audit(
-            candidate_path, pool_path, selected_ids
+            candidate_path, index_path, pool_path, selected_ids
         )
         records.append(
             ArtifactRecord(
@@ -736,15 +737,27 @@ def write_sft_selection_audit(
                 metadata={"record_count": candidate_count},
             )
         )
+        records.append(
+            ArtifactRecord(
+                "sft-candidate-pool-index",
+                "audit",
+                "candidate_pool_index",
+                path=index_path.relative_to(workspace.root).as_posix(),
+                metadata={"record_count": candidate_count},
+            )
+        )
     return tuple(records)
 
 
 def _write_sft_candidate_pool_audit(
-    target: Path, source: Path, selected_ids: list[Any]
+    target: Path, index: Path, source: Path, selected_ids: list[Any]
 ) -> int:
-    seen: set[str] = set()
+    records: dict[str, dict[str, Any]] = {}
+    digest = hashlib.sha256()
+    offset = 0
 
     def lines() -> Iterable[str]:
+        nonlocal offset
         with source.open("r", encoding="utf-8", newline="\n") as stream:
             for line in stream:
                 if not line.strip():
@@ -753,10 +766,9 @@ def _write_sft_candidate_pool_audit(
                 if not isinstance(row, Mapping):
                     raise ValueError("SFT candidate pool must be non-empty JSONL objects")
                 record_id = str(row.get("trajectory_id") or row.get("record_id") or "")
-                if not record_id or record_id in seen:
+                if not record_id or record_id in records:
                     raise ValueError("SFT candidate pool requires unique trajectory identities")
                 question, response = _selected_example_question_response(row)
-                seen.add(record_id)
                 normalized = {
                     **row,
                     "schema_version": "ade.candidate_example.v1",
@@ -765,15 +777,37 @@ def _write_sft_candidate_pool_audit(
                     "question": question,
                     "response": response,
                 }
-                yield json.dumps(normalized, sort_keys=True) + "\n"
-        if not seen:
+                encoded = json.dumps(normalized, sort_keys=True)
+                # Match write_text_atomic's UTF-8 encoding and native newline.
+                physical = (encoded + os.linesep).encode("utf-8")
+                records[record_id] = {
+                    "offset": offset,
+                    "size_bytes": len(physical),
+                    "sha256": hashlib.sha256(physical).hexdigest(),
+                }
+                digest.update(physical)
+                offset += len(physical)
+                yield encoded + "\n"
+        if not records:
             raise ValueError("SFT candidate pool must be non-empty JSONL objects")
-        missing = sorted(set(map(str, selected_ids)) - seen)
+        missing = sorted(set(map(str, selected_ids)) - records.keys())
         if missing:
             raise ValueError(f"SFT selected examples lack candidate records: {missing}")
 
     write_text_atomic(target, lines())
-    return len(seen)
+    write_json_atomic(
+        index,
+        {
+            "schema_version": "ade.sft_candidate_index.v1",
+            "candidate_pool": {
+                "sha256": digest.hexdigest(),
+                "size_bytes": offset,
+                "record_count": len(records),
+            },
+            "records": records,
+        },
+    )
+    return len(records)
 
 
 def _selected_example_question_response(

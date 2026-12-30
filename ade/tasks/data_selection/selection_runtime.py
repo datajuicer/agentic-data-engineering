@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter
 import json
 
+from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 from ade.tasks.data_selection.selection_contract import (
     validate_selection_source,
 )
@@ -62,9 +63,7 @@ async def execute_selection_async(
             raise RuntimeError("Judge enrichment is disabled for this selection artifact")
     training_rows = _jsonl(training_dataset, "training_dataset")
     enriched_inventory = _with_training_examples(inventory, training_rows)
-    selected = await entrypoint(
-        json.loads(json.dumps(enriched_inventory)), select_size, judge_batch
-    )
+    selected = await entrypoint(enriched_inventory, select_size, judge_batch)
     if (
         not isinstance(selected, list)
         or not selected
@@ -74,13 +73,14 @@ async def execute_selection_async(
         raise ValueError("selection.py must return unique non-empty trajectory IDs")
     if len(selected) != select_size:
         raise ValueError("selection.py returned the wrong number of trajectory IDs")
-    return _materialize(inventory, _jsonl(training_dataset, "training_dataset"), selected)
+    return _materialize(inventory, training_rows, selected)
 
 
 def _with_training_examples(
     inventory: list[dict[str, object]],
     training: list[dict[str, object]],
 ) -> list[dict[str, object]]:
+    """Build an isolated selector input from decoded JSON records."""
     by_trajectory: dict[str, dict[str, object]] = {}
     for row in training:
         trajectory_id = _text(row.get("trajectory_id"), "trajectory_id")
@@ -98,9 +98,20 @@ def _with_training_examples(
                 raise ValueError(
                     f"candidate inventory trajectory lacks training example: {trajectory_id}"
                 )
-            examples.append(dict(by_trajectory[trajectory_id]))
-        enriched.append({**group, "training_examples": examples})
+            examples.append(_copy_json(by_trajectory[trajectory_id]))
+        group_copy = {key: _copy_json(value) for key, value in group.items()}
+        group_copy["training_examples"] = examples
+        enriched.append(group_copy)
     return enriched
+
+
+def _copy_json(value: object) -> object:
+    """Copy containers from decoded JSON while sharing immutable scalar values."""
+    if isinstance(value, dict):
+        return {key: _copy_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_json(item) for item in value]
+    return value
 
 
 def _materialize(
@@ -122,7 +133,7 @@ def _materialize(
             raise ValueError(f"candidate {candidate_id} has invalid trajectory_ids")
         if candidate_id in groups:
             raise ValueError(f"duplicate candidate_id: {candidate_id}")
-        if set(trajectory_ids).intersection(trajectory_to_group):
+        if any(item in trajectory_to_group for item in trajectory_ids):
             raise ValueError("trajectory IDs appear in multiple candidate groups")
         token_count = row.get("token_count")
         if type(token_count) is not int or token_count <= 0:
@@ -241,7 +252,7 @@ def _jsonl(content: bytes, label: str) -> list[dict[str, object]]:
     try:
         values = [
             json.loads(line)
-            for line in content.decode("utf-8").splitlines()
+            for line in iter_jsonl_lines(content)
             if line.strip()
         ]
     except (UnicodeDecodeError, json.JSONDecodeError) as error:

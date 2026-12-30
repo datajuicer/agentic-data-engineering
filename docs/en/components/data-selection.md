@@ -15,6 +15,11 @@ training binding. Existing configs can omit the pin. A changed source at the sam
 path then rebuilds the cache on the next materialization; pin the digest for
 comparisons that require a stable pool across materializations.
 
+The deterministic random baseline scans the same physical JSONL records as
+the pool materializer. Blank lines do not take up a selection slot. Candidate
+IDs retain their source line positions, and the baseline verifies the row
+count and configured source pin before emitting a selection script.
+
 The required entry point is:
 
 ```text

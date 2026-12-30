@@ -24,13 +24,17 @@ class SourceIdentityTest(unittest.TestCase):
         self.source = Path(tmp.name) / "pool.jsonl"
         self.original = self.write("A")
         self.loader = Mock()
-        self.loader.return_value.apply_chat_template.return_value = [1, 2]
+        self.loader.return_value.apply_chat_template.return_value = [[1, 2]]
         module = Mock()
         module.AutoTokenizer.from_pretrained = self.loader
         modules = patch.dict(sys.modules, transformers=module)
         modules.start()
         self.addCleanup(modules.stop)
-        self.addCleanup(pool._build_fixed_pool_cached.cache_clear)
+        self.model = Path(tmp.name)
+        (self.model / "tokenizer.json").write_bytes(b"{}")
+        (self.model / "tokenizer_config.json").write_bytes(
+            b'{"tokenizer_class":"PreTrainedTokenizerFast"}'
+        )
 
     def write(self, answer):
         row = {"conversations": [
@@ -42,7 +46,7 @@ class SourceIdentityTest(unittest.TestCase):
         return hashlib.sha256(raw).hexdigest()
 
     def build(self, **kwargs):
-        return pool.build_fixed_pool(str(self.source), "offline", "system", **kwargs)
+        return pool.build_fixed_pool(str(self.source), str(self.model), "system", **kwargs)
 
     def test_same_path_size_and_mtime(self):
         stat = self.source.stat()
@@ -66,10 +70,27 @@ class SourceIdentityTest(unittest.TestCase):
         self.loader.assert_called_once()
 
     def test_changed_between_hash_and_read(self):
-        with patch.object(Path, "read_bytes", return_value=b"changed"):
+        original_open = pool.FileIO
+
+        def replace_before_read(*args):
+            self.write("B")
+            return original_open(*args)
+
+        with patch.object(pool, "FileIO", replace_before_read):
             with self.assertRaisesRegex(ValueError, "changed while"):
                 self.build()
-        self.loader.assert_not_called()
+        self.assertEqual(self.build()[2]["source_rows"], 1)
+
+    def test_tokenizer_replacement(self):
+        self.build()
+        (self.model / "tokenizer.json").write_bytes(b'{"changed":true}')
+        self.build()
+        self.assertEqual(self.loader.call_count, 2)
+
+    def test_unicode_separator_inside_record(self):
+        self.source.write_bytes(self.source.read_bytes().replace(
+            b"question", "one\u2028two".encode()
+        ))
         self.assertEqual(self.build()[2]["source_rows"], 1)
 
     def test_invalid_pin(self):

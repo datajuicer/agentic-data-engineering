@@ -723,41 +723,9 @@ def write_sft_selection_audit(
         pool_path = Path(candidate_pool_path)
         if not pool_path.is_file():
             raise FileNotFoundError(f"SFT candidate pool does not exist: {pool_path}")
-        pool_bytes = pool_path.read_bytes()
-        pool_rows = [
-            json.loads(line)
-            for line in pool_bytes.decode("utf-8").split("\n")
-            if line.strip()
-        ]
-        if not pool_rows or not all(isinstance(row, Mapping) for row in pool_rows):
-            raise ValueError("SFT candidate pool must be non-empty JSONL objects")
-        normalized_pool = []
-        seen_candidate_records: set[str] = set()
-        for row in pool_rows:
-            record_id = str(row.get("trajectory_id") or row.get("record_id") or "")
-            if not record_id or record_id in seen_candidate_records:
-                raise ValueError("SFT candidate pool requires unique trajectory identities")
-            question, response = _selected_example_question_response(row)
-            seen_candidate_records.add(record_id)
-            normalized_pool.append(
-                {
-                    **dict(row),
-                    "schema_version": "ade.candidate_example.v1",
-                    "record_id": record_id,
-                    "candidate_id": row.get("candidate_id"),
-                    "question": question,
-                    "response": response,
-                }
-            )
-        missing_candidates = sorted(set(map(str, selected_ids)) - seen_candidate_records)
-        if missing_candidates:
-            raise ValueError(
-                f"SFT selected examples lack candidate records: {missing_candidates}"
-            )
         candidate_path = root / "candidate_pool.jsonl"
-        write_text_atomic(
-            candidate_path,
-            "".join(json.dumps(row, sort_keys=True) + "\n" for row in normalized_pool),
+        candidate_count = _write_sft_candidate_pool_audit(
+            candidate_path, pool_path, selected_ids
         )
         records.append(
             ArtifactRecord(
@@ -765,10 +733,47 @@ def write_sft_selection_audit(
                 "audit",
                 "candidate_pool",
                 path=candidate_path.relative_to(workspace.root).as_posix(),
-                metadata={"record_count": len(normalized_pool)},
+                metadata={"record_count": candidate_count},
             )
         )
     return tuple(records)
+
+
+def _write_sft_candidate_pool_audit(
+    target: Path, source: Path, selected_ids: list[Any]
+) -> int:
+    seen: set[str] = set()
+
+    def lines() -> Iterable[str]:
+        with source.open("r", encoding="utf-8", newline="\n") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, Mapping):
+                    raise ValueError("SFT candidate pool must be non-empty JSONL objects")
+                record_id = str(row.get("trajectory_id") or row.get("record_id") or "")
+                if not record_id or record_id in seen:
+                    raise ValueError("SFT candidate pool requires unique trajectory identities")
+                question, response = _selected_example_question_response(row)
+                seen.add(record_id)
+                normalized = {
+                    **row,
+                    "schema_version": "ade.candidate_example.v1",
+                    "record_id": record_id,
+                    "candidate_id": row.get("candidate_id"),
+                    "question": question,
+                    "response": response,
+                }
+                yield json.dumps(normalized, sort_keys=True) + "\n"
+        if not seen:
+            raise ValueError("SFT candidate pool must be non-empty JSONL objects")
+        missing = sorted(set(map(str, selected_ids)) - seen)
+        if missing:
+            raise ValueError(f"SFT selected examples lack candidate records: {missing}")
+
+    write_text_atomic(target, lines())
+    return len(seen)
 
 
 def _selected_example_question_response(

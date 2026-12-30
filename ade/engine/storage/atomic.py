@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 import json
@@ -45,7 +46,8 @@ def write_json_atomic(path: str | Path, payload: Any) -> None:
             pass
 
 
-def write_text_atomic(path: str | Path, content: str) -> None:
+def write_text_atomic(path: str | Path, content: str | Iterable[str]) -> None:
+    """Publish text or an iterable of text chunks after the complete write."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
@@ -53,7 +55,10 @@ def write_text_atomic(path: str | Path, content: str) -> None:
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(content)
+            if isinstance(content, str):
+                handle.write(content)
+            else:
+                handle.writelines(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)

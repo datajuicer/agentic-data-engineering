@@ -7,21 +7,35 @@ import random
 from typing import Mapping
 
 from ade.tasks.contracts import BaselineArtifactRequest, CompiledArtifact
-from ade.tasks.data_selection.fixed_pool import build_fixed_pool_from_task
+from ade.tasks.data_selection.fixed_pool import (
+    build_fixed_pool_from_task,
+    read_fixed_pool_candidate_ids,
+)
+from ade.tasks.data_selection.jsonl import iter_jsonl_lines
 
 
 def build_baseline(request: BaselineArtifactRequest) -> CompiledArtifact:
-    groups = _canonical_singleton_groups(request.task_config)
-    if groups is None:
+    data = request.task_config.get("data")
+    if isinstance(data, Mapping) and "fixed_training_data" in data:
+        candidates = read_fixed_pool_candidate_ids(data)
+        selection_size = _positive_int(request.task_config.get("select_size"), "select_size")
+        if selection_size > len(candidates):
+            raise ValueError(
+                "Data Selection baseline cannot satisfy select_size with complete groups"
+            )
+        # With singleton groups, the first way to reach a quota is its shuffled prefix.
+        random.Random(request.seed).shuffle(candidates)
+        selected_ids = sorted(candidates[:selection_size])
+    else:
         inventory, _training, _stats = build_fixed_pool_from_task(request.task_config)
         groups = _groups(inventory)
-    selection_size = _positive_int(request.task_config.get("select_size"), "select_size")
-    selected = _sample_complete_groups(groups, selection_size, request.seed)
-    selected_ids = [
-        trajectory_id
-        for group in selected
-        for trajectory_id in group["trajectory_ids"]
-    ]
+        selection_size = _positive_int(request.task_config.get("select_size"), "select_size")
+        selected = _sample_complete_groups(groups, selection_size, request.seed)
+        selected_ids = [
+            trajectory_id
+            for group in selected
+            for trajectory_id in group["trajectory_ids"]
+        ]
     source = (
         "async def select_trajectories(candidate_inventory, select_size, judge):\n"
         f"    return {selected_ids!r}\n"
@@ -31,23 +45,6 @@ def build_baseline(request: BaselineArtifactRequest) -> CompiledArtifact:
         kind="data_selection",
         content=source,
     )
-
-
-def _canonical_singleton_groups(
-    task_config: Mapping[str, object],
-) -> list[dict[str, object]] | None:
-    data = task_config.get("data")
-    if not isinstance(data, Mapping) or "fixed_training_data" not in data:
-        return None
-    pool_size = _positive_int(data.get("pool_size"), "data.pool_size")
-    return [
-        {
-            "candidate_id": trajectory_id,
-            "trajectory_ids": [trajectory_id],
-        }
-        for row_index in range(pool_size)
-        for trajectory_id in (f"openthoughts-{row_index:04d}",)
-    ]
 
 
 def _sample_complete_groups(
@@ -76,7 +73,7 @@ def _groups(content: bytes) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     seen_candidates: set[str] = set()
     seen_trajectories: set[str] = set()
-    for line_number, line in enumerate(content.decode("utf-8").splitlines(), 1):
+    for line_number, line in enumerate(iter_jsonl_lines(content), 1):
         if not line.strip():
             continue
         try:
